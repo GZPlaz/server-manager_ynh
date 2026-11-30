@@ -1485,6 +1485,7 @@
     active: null,
     wrap: store.get('wrap', false),
     fontSize: store.get('editorFont', 13),
+    openSeq: 0,
   };
 
   function detectIndent(text) {
@@ -1574,10 +1575,11 @@
       basic: false,
       newDoc: (text, mode) => CodeMirror.Doc(text, mode),
       show(tab) {
-        cm.swapDoc(tab.doc);
+        if (cm.getDoc() !== tab.doc) cm.swapDoc(tab.doc);
         cm.setOption('indentWithTabs', tab.indent === '\t');
         cm.setOption('indentUnit', indentUnitOf(tab));
         cm.refresh();
+        requestAnimationFrame(() => { if (cm.getDoc() === tab.doc) cm.refresh(); });
       },
       value: (tab) => tab.doc.getValue(),
       setValue(tab, text) { tab.doc.setValue(text); tab.doc.clearHistory(); },
@@ -1690,6 +1692,9 @@
   const closeEditor = hideEditor;
 
   async function openEditor(path) {
+    // Only the most recently requested file may take the editor: an earlier,
+    // slower request must not replace it when it finishes
+    const seq = ++ED.openSeq;
     const existing = ED.tabs.find((t) => t.path === path);
     if (existing) {
       await showEditor();
@@ -1721,7 +1726,16 @@
       doc: ED.engine.newDoc(d.content, mode),
     };
     ED.engine.markClean(tab);
+    const again = ED.tabs.find((t) => t.path === d.path);
+    if (again) { // opened twice quickly (tap + double tap)
+      if (seq === ED.openSeq) { await showEditor(); activateTab(again); }
+      return;
+    }
     ED.tabs.push(tab);
+    if (seq !== ED.openSeq) {
+      renderEditor();
+      return;
+    }
     logMsg('info', `Opened ${d.path} in the editor`);
     await showEditor();
     activateTab(tab);
