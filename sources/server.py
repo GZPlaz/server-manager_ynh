@@ -37,7 +37,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 from terminal import TerminalError, TerminalManager, WebSocket, accept_key, clamp
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
@@ -1151,14 +1151,13 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         self._security_headers()
         if name == "index.html":
-            # Some browsers (older Safari) don't match WebSockets with 'self'.
-            host = self.headers.get("Host") or ""
-            ws = f" wss://{host} ws://{host}" if host and all(c.isalnum() or c in ".-:[]" for c in host) else ""
+            # WebSockets are allowed by scheme: some Safari versions don't match them
+            # with 'self' or with the host name and refuse to open the terminal.
             # 'unsafe-inline' styles are needed by the terminal emulator (xterm.js)
             self.send_header(
                 "Content-Security-Policy",
                 "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; "
-                f"script-src 'self'; connect-src 'self'{ws}; object-src 'none'; "
+                "script-src 'self'; connect-src 'self' wss: ws:; object-src 'none'; "
                 "base-uri 'none'; form-action 'self'; frame-ancestors 'self'")
         self.end_headers()
         if self.command != "HEAD":

@@ -2096,12 +2096,20 @@
   }
 
   function wsConnection(params, cb) {
-    const url = new URL(apiUrl('terminal', params), location.href);
-    url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    url.hash = '';
+    // Build the address as text: some Safari versions refuse to change a URL's scheme to ws(s)
+    const page = new URL(apiUrl('terminal', params), location.href);
+    const url = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + page.pathname + page.search;
     let opened = false;
     let done = false;
-    const ws = new WebSocket(url.href);
+    let ws;
+    try {
+      ws = new WebSocket(url);
+    } catch (err) {
+      // Safari throws right away ("The operation is insecure") when it won't open a
+      // WebSocket: report it like a failed connection, so compatibility mode is used
+      setTimeout(() => cb.onClose(err && err.message ? err.message : 'error', false), 0);
+      return { kind: 'websocket', send: () => {}, close: () => {} };
+    }
     ws.binaryType = 'arraybuffer';
     const finish = (reason) => {
       if (done) return;
