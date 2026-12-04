@@ -39,6 +39,7 @@ class ServerTestCase(unittest.TestCase):
         server.Handler.api = server.Api(server.FileSystem(cls.root), cls.terminal)
         server.Handler.load_static()
         server.Handler.scripts_dir = os.path.join(cls.tmp, "scripts")
+        server.Handler.builtin_dir = os.path.join(os.path.dirname(__file__), "..", "builtin-scripts")
         cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         cls.httpd.daemon_threads = True
         cls.port = cls.httpd.server_address[1]
@@ -600,6 +601,17 @@ class ServerTestCase(unittest.TestCase):
         self.assertEqual(self.post("terminal/scripts/rename", {"name": "hello.sh", "new_name": "bye.sh"})[0], 200)
         self.assertEqual(self.post("terminal/scripts/run", {"name": "bye.sh", "args": "-v"})[0], 200)
         self.assertEqual(self.post("terminal/scripts/delete", {"name": "bye.sh"})[0], 200)
+        # Built-in scripts: listed, readable, runnable, not writable
+        status, data = self.get("terminal/scripts/list")
+        builtin = {i["name"]: i for i in data["builtin"]}
+        self.assertIn("schoology-schedule.py", builtin)
+        self.assertIn("Schoology", builtin["schoology-schedule.py"]["description"])
+        status, data = self.get("terminal/scripts/read", name="schoology-schedule.py", builtin="1")
+        self.assertEqual(status, 200)
+        self.assertIn("def main", data["content"])
+        self.assertEqual(self.get("terminal/scripts/read", name="../server.py", builtin="1")[0], 404)
+        self.assertEqual(self.post("terminal/scripts/run", {"name": "schoology-schedule.py", "builtin": True})[0], 200)
+        self.assertEqual(self.post("terminal/scripts/run", {"name": "nope.py", "builtin": True})[0], 404)
         self.assertEqual(self.get("terminal/scripts/list")[1]["scripts"], [])
         # Scripts follow the terminal: disabled terminal, no scripts
         self.terminal.enabled = False

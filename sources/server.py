@@ -23,6 +23,7 @@ import mimetypes
 import os
 import posixpath
 import pwd
+import re
 import shutil
 import socket
 import stat
@@ -37,7 +38,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 from terminal import TerminalError, TerminalManager, WebSocket, accept_key, clamp
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
@@ -271,6 +272,25 @@ class FileSystem:
             candidate = f"{base} ({label}){ext}"
             counter += 1
         return candidate
+
+
+def script_description(path):
+    """First line of a script's docstring or leading comment, for the scripts list."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            head = f.read(4000)
+    except OSError:
+        return ""
+    m = re.search(r'^(?:#!.*\n)?(?:\s*#.*\n)*?\s*(?:"""|\'\'\')\s*(.+)', head)
+    if m:
+        return m.group(1).strip()
+    for line in head.splitlines()[1:]:
+        line = line.strip()
+        if line.startswith("#") and len(line) > 2:
+            return line.lstrip("# ").strip()
+        if line:
+            break
+    return ""
 
 
 def valid_name(name):
@@ -1277,6 +1297,18 @@ class Handler(BaseHTTPRequestHandler):
     # ---- saved scripts (run in the terminal) -------------------------------
 
     scripts_dir = None
+    builtin_dir = None
+
+    def _builtin_scripts(self):
+        """Scripts shipped with the app: read-only, can be run or copied."""
+        items = []
+        if self.builtin_dir and os.path.isdir(self.builtin_dir):
+            for de in os.scandir(self.builtin_dir):
+                if de.is_file() and not de.name.startswith("."):
+                    items.append({"name": de.name, "path": de.path, "builtin": True,
+                                  "description": script_description(de.path)})
+        items.sort(key=lambda i: i["name"].lower())
+        return items
 
     def _script_path(self, name):
         name = valid_name(name)
@@ -1296,9 +1328,15 @@ class Handler(BaseHTTPRequestHandler):
                     items.append({"name": de.name, "size": st.st_size, "mtime": int(st.st_mtime),
                                   "path": de.path})
             items.sort(key=lambda i: i["name"].lower())
-            return {"dir": self.scripts_dir, "scripts": items}
+            return {"dir": self.scripts_dir, "scripts": items, "builtin": self._builtin_scripts()}
         if action == "read":
-            path = self._script_path(req.arg("name"))
+            if req.arg("builtin") == "1":
+                match = [i for i in self._builtin_scripts() if i["name"] == req.arg("name")]
+                if not match:
+                    raise ApiError(404, "No such built-in script")
+                path = match[0]["path"]
+            else:
+                path = self._script_path(req.arg("name"))
             with open(path, "rb") as f:
                 raw = f.read(MAX_EDIT_SIZE + 1)
             if len(raw) > MAX_EDIT_SIZE:
@@ -1344,7 +1382,15 @@ class Handler(BaseHTTPRequestHandler):
             req.audit("script-delete", path)
             return {"ok": True}
         if action == "run":  # only logged: the script runs in the user's terminal session
-            req.audit("script-run", f"{self._script_path(body.get('name'))} {body.get('args') or ''}".strip())
+            if body.get("builtin"):
+                match = [i for i in self._builtin_scripts() if i["name"] == body.get("name")]
+                if not match:
+                    raise ApiError(404, "No such built-in script")
+                path = match[0]["path"]
+            else:
+                path = self._script_path(body.get("name"))
+            # Arguments may contain names; passwords are never passed as arguments
+            req.audit("script-run", path)
             return {"ok": True}
         raise ApiError(404, "Not found")
 
@@ -1427,6 +1473,7 @@ def main():
     Handler.api = Api(FileSystem(root, inherit_owner=inherit_owner), terminal)
     Handler.user_header = os.environ.get("SM_USER_HEADER", "YNH_USER")
     Handler.scripts_dir = os.environ.get("SM_SCRIPTS_DIR") or None
+    Handler.builtin_dir = os.environ.get("SM_BUILTIN_SCRIPTS_DIR") or os.path.join(BASE_DIR, "builtin-scripts")
     Handler.load_static()
 
     server = ThreadingHTTPServer((host, port), Handler)

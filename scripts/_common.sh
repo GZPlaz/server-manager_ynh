@@ -44,8 +44,11 @@ _install_app_files() {
     mkdir -p "$install_dir/static"
     cp "$YNH_APP_BASEDIR/sources/server.py" "$YNH_APP_BASEDIR/sources/terminal.py" "$install_dir/"
     cp -r "$YNH_APP_BASEDIR/sources/static/." "$install_dir/static/"
+    ynh_safe_rm "$install_dir/builtin-scripts"
+    cp -r "$YNH_APP_BASEDIR/sources/builtin-scripts" "$install_dir/builtin-scripts"
     chown -R "root:$app" "$install_dir"
     chmod -R u=rwX,g=rX,o= "$install_dir"
+    chmod 750 "$install_dir"/builtin-scripts/*
 }
 
 # Folder of the saved scripts, private to the user the service runs as
@@ -53,4 +56,18 @@ _setup_scripts_dir() {
     mkdir -p "$data_dir/scripts"
     chown -R "$run_user:$run_user" "$data_dir/scripts"
     chmod 700 "$data_dir/scripts"
+}
+
+# Restart the app a few seconds after the current script ends.
+# Upgrades and configuration changes are often started from the app's own
+# terminal: restarting right away would end that terminal session, and with it
+# the upgrade, leaving the app stopped ("502 Bad Gateway").
+_restart_later() {
+    if systemd-run --quiet --collect --on-active=10 --unit="$app-restart-$(date +%s)" \
+        --description="Restart $app after its upgrade or reconfiguration" \
+        systemctl restart "$app.service"; then
+        ynh_print_info "$app will restart in about 10 seconds."
+    else
+        ynh_systemctl --service="$app" --action="restart" --wait_until="listening on"
+    fi
 }

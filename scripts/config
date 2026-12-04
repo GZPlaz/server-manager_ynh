@@ -37,7 +37,7 @@ ynh_app_config_apply() {
     _set_run_user
     _setup_scripts_dir
     ynh_config_add_systemd
-    ynh_systemctl --service="$app" --action="restart" --wait_until="listening on"
+    _restart_later
 }
 
 #=================================================

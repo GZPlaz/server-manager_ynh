@@ -2423,12 +2423,12 @@
     runInTerminal(executable ? path : `bash ${path}`);
   }
 
-  async function runScript(name, args = '') {
+  async function runScript(name, args = '', builtin = false) {
     try {
       const list = await api('GET', 'terminal/scripts/list');
-      const item = list.scripts.find((i) => i.name === name);
+      const item = (builtin ? list.builtin || [] : list.scripts).find((i) => i.name === name);
       if (!item) throw new Error(`The script ${name} doesn't exist anymore`);
-      await api('POST', 'terminal/scripts/run', { body: { name, args } });
+      await api('POST', 'terminal/scripts/run', { body: { name, builtin } });
       logMsg('info', `Running script ${name}${args ? ' ' + args : ''}`);
       runInTerminal(shellQuote(item.path) + (args.trim() ? ' ' + args.trim() : ''));
     } catch (err) {
@@ -2473,10 +2473,41 @@
           h('button', { class: 'btn', type: 'button', text: 'Delete', onclick: () => deleteScript(item.name) }));
       }));
       if (!r.scripts.length) {
-        list.append(h('li', { class: 'empty-note', text: 'No scripts yet. Tap “New script” to write one, then run it with one tap.' }));
+        list.append(h('li', { class: 'empty-note', text: 'No scripts of your own yet. Tap “New script” to write one, then run it with one tap.' }));
+      }
+      const builtin = r.builtin || [];
+      if (builtin.length) {
+        list.prepend(...[h('li', { class: 'scripts-heading', text: 'Built-in scripts' })].concat(builtin.map((item) => {
+          const key = 'builtin:' + item.name;
+          const args = h('input', { class: 's-args', type: 'text', placeholder: 'Arguments', spellcheck: 'false', autocapitalize: 'off', autocorrect: 'off' });
+          args.value = typed.get(key) || '';
+          args.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') runScript(item.name, args.value, true); });
+          return h('li', { class: 'builtin', dataset: { name: key } },
+            h('span', { class: 's-name', text: item.name }),
+            h('span', { class: 's-meta s-desc', text: item.description || '' }),
+            args,
+            h('button', { class: 'btn primary', type: 'button', text: 'Run', onclick: () => runScript(item.name, args.value, true) }),
+            h('button', { class: 'btn', type: 'button', text: 'Help', title: 'Show how to use it', onclick: () => runScript(item.name, '--help', true) }),
+            h('button', { class: 'btn', type: 'button', text: 'Copy to my scripts', onclick: () => copyBuiltin(item.name) }));
+        }), [h('li', { class: 'scripts-heading', text: 'My scripts' })]));
       }
     } catch (err) {
       list.replaceChildren(h('li', { class: 'empty-note', text: 'Could not load the scripts: ' + err.message }));
+    }
+  }
+
+  async function copyBuiltin(name) {
+    try {
+      const r = await api('GET', 'terminal/scripts/read', { params: { name, builtin: '1' } });
+      let target = name;
+      const existing = (await api('GET', 'terminal/scripts/list')).scripts.map((i) => i.name);
+      for (let i = 2; existing.includes(target); i++) target = name.replace(/(\.[^.]*)?$/, ` (${i})$1`);
+      await api('POST', 'terminal/scripts/save', { body: { name: target, content: r.content, create: true } });
+      logMsg('ok', `Copied ${name} to your scripts as ${target}`);
+      loadScripts();
+      openEditor('script:' + target, target);
+    } catch (err) {
+      fail(err, 'Could not copy the script');
     }
   }
 

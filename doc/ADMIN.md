@@ -19,6 +19,10 @@ Upgrading or restarting the app ends the open terminal sessions: run `yunohost a
 
 The Scripts tab keeps scripts in `/home/yunohost.app/__APP__/scripts/` (readable only by the user the app runs as, and included in the app's backups). They run in the web terminal, with the same rights as the terminal (root with full access), so they follow the **Terminal** permission: users without it can't see or run them. Saving, renaming, deleting and running scripts is recorded in the audit log.
 
+Built-in scripts (shipped with the app, read-only) appear at the top of the Scripts tab: they can be run with arguments, show their help, or be copied to your own scripts to change them.
+
+Upgrades and configuration changes no longer stop the app while they run: it restarts about 10 seconds after they finish, so they can safely be started from the app's own terminal.
+
 ### Changing the managed folder or the access level
 
 Go to Applications > Server Manager > Configuration in the YunoHost admin interface, or use the command line:

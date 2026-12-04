@@ -5,9 +5,9 @@ It logs in to Schoology with your username and password, finds each friend
 you name, reads the course list shown on their profile (and yours), and
 writes:
 
-  schedules/master_schedule.csv   one row per person, one column per period
+  ~/schedules/master_schedule.csv one row per person, one column per period
                                   ("Other courses" when no period is shown)
-  schedules/classes.csv           one row per class (course + section), with
+  ~/schedules/classes.csv          one row per class (course + section), with
                                   who from the list is in it
 
 Two people are in the same class when the course and its section line are
@@ -305,7 +305,8 @@ def main():
     parser.add_argument("username", help="your Schoology username or email")
     parser.add_argument("friends", nargs="*", help="friends' names (as in Schoology) or profile links")
     parser.add_argument("--friends-file", help="text file with one friend (name or profile link) per line")
-    parser.add_argument("--out", default="schedules", help="output folder (default: ./schedules)")
+    parser.add_argument("--out", default=os.path.join(os.path.expanduser("~"), "schedules"),
+                        help="output folder (default: schedules in your home folder)")
     parser.add_argument("--find", help="also list who takes a class matching this text")
     parser.add_argument("--debug", action="store_true", help="save the pages read in OUT/debug/")
     args = parser.parse_args()
