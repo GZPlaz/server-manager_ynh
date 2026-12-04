@@ -1,33 +1,96 @@
 #!/usr/bin/env python3
 """Build a schedule sheet for you and the friends you list, from Schoology.
 
-It logs in to Schoology with your username and password, finds each friend
-you name, reads the course list shown on their profile (and yours), and
-writes:
+HOW IT WORKS
+  The script logs in to Schoology as you, finds each friend you list, reads
+  the course list shown on their profile (and on yours), and writes two
+  spreadsheets (CSV files, open them in the editor, Excel or Google Sheets):
 
-  ~/schedules/master_schedule.csv one row per person, one column per period
-                                  ("Other courses" when no period is shown)
-  ~/schedules/classes.csv          one row per class (course + section), with
-                                  who from the list is in it
+    master_schedule.csv  one row per person, one column per period:
+                         which course each person has when. Courses whose
+                         section doesn't say "Period N" go in "Other courses".
+    classes.csv          one row per class (course + section) with who from
+                         your list is in it.
 
-Two people are in the same class when the course and its section line are
-identical. A course goes in a period column when its section line says
-"Period N" (e.g. "Period 4 (B38901- 3)", "AChem Period 2").
+  Two people are in the same class when both the course and its section line
+  are the same (so Chemistry period 2 and Chemistry period 5 are different).
+  Your password is asked when the script starts (typing is hidden) and is
+  never saved.
 
-Examples
---------
-  schoology-schedule.py https://myschool.schoology.com myname "Alex Kim" "Sam Lee"
-  schoology-schedule.py https://myschool.schoology.com myname "Alex Kim" https://myschool.schoology.com/user/123456/info
-  schoology-schedule.py https://myschool.schoology.com myname --friends-file friends.txt --find chem
+USAGE
+  schoology-schedule.py LINK USERNAME [FRIEND ...] [options]
 
-Your password is asked when the script starts (hidden) and is never saved.
-Use --debug to save the pages read, if something can't be found.
+    LINK      your Schoology address, e.g. https://myschool.schoology.com
+    USERNAME  what you type in the Schoology login form
+    FRIEND    a friend's name as shown in Schoology, in quotes if it has a
+              space ("Alex Kim"), or a link to their profile
+              (https://myschool.schoology.com/user/123456/info)
+
+  In the Scripts tab of Server Manager, put everything after the script name
+  in the "Arguments" field and tap Run. Type your password in the command
+  field under the terminal when it asks.
+
+EXAMPLES
+  A few friends:
+    https://myschool.schoology.com my.name "Alex Kim" "Sam Lee"
+
+  Who takes chemistry, and when (handy before changing schedules):
+    https://myschool.schoology.com my.name "Alex Kim" "Sam Lee" --find chem
+
+  A friend with a common name (use their profile link instead):
+    https://myschool.schoology.com my.name https://myschool.schoology.com/user/123456/info
+
+LOTS OF NAMES
+  1. Put the names in a text file, one per line. In Server Manager: open your
+     home folder (/root with full access), tap "New file", name it
+     friends.txt, type the names and save:
+
+       # my friends (lines starting with # are ignored)
+       Alex Kim
+       Sam Lee
+       https://myschool.schoology.com/user/123456/info
+
+  2. Run with --friends-file instead of typing the names:
+       https://myschool.schoology.com my.name --friends-file friends.txt
+     (the file is looked for where you give it, then in your home folder)
+
+  3. One run reads at most 40 friends, about one page per second, so that
+     Schoology doesn't flag your account. For more, split the names into
+     several files and add each batch to the same sheet with --add:
+       ... --friends-file friends1.txt
+       ... --friends-file friends2.txt --add
+       ... --friends-file friends3.txt --add
+     --add keeps everyone already in the sheet and adds (or updates) the
+     people of this run. Without --add, a run starts a new sheet.
+
+  4. To update one friend later (they changed classes):
+       ... "Alex Kim" --add
+
+  5. Names that can't be found are listed at the end of the run: check their
+     spelling as shown in Schoology, or use their profile link. When several
+     people match a name, their profile links are printed: pick the right one.
+
+OPTIONS
+  --friends-file FILE  read friends from FILE (one per line)
+  --add                add to the existing sheet instead of starting a new one
+  --find TEXT          list who takes a course matching TEXT, period by period
+  --out FOLDER         where to write the sheets (default: ~/schedules)
+  --debug              save the pages read in FOLDER/debug/, to find out
+                       why something can't be read
+
+PROBLEMS
+  "Login failed"           check username and password. Schools that log in
+                           through Google or Microsoft can't be used.
+  "no course list found"   the profile doesn't show courses to you.
+  Courses all in "Other"   the section lines don't say "Period N".
+  Anything else            run again with --debug and send the debug files.
 """
 
 import argparse
 import csv
 import getpass
 import html
+import json
 import http.cookiejar
 import os
 import re
@@ -267,9 +330,19 @@ def write_csv(path, header, rows):
         writer.writerows(rows)
 
 
+def load_people(out_dir):
+    try:
+        with open(os.path.join(out_dir, "people.json"), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
 def build(people, out_dir, find=None):
     """people: {name: [course dicts]}"""
     os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, "people.json"), "w", encoding="utf-8") as f:
+        json.dump(people, f, indent=1)  # kept for --add
     periods = sorted({c["period"] for cs in people.values() for c in cs}, key=period_key)
     label = lambda c: f"{c['course']} ({c['section']})" if c["section"] else c["course"]
     write_csv(os.path.join(out_dir, "master_schedule.csv"), ["Name"] + periods,
@@ -300,7 +373,8 @@ def build(people, out_dir, find=None):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Schedule sheet for you and your friends, from Schoology.")
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                     usage="%(prog)s LINK USERNAME [FRIEND ...] [options]")
     parser.add_argument("link", help="your Schoology link, e.g. https://myschool.schoology.com")
     parser.add_argument("username", help="your Schoology username or email")
     parser.add_argument("friends", nargs="*", help="friends' names (as in Schoology) or profile links")
@@ -308,17 +382,29 @@ def main():
     parser.add_argument("--out", default=os.path.join(os.path.expanduser("~"), "schedules"),
                         help="output folder (default: schedules in your home folder)")
     parser.add_argument("--find", help="also list who takes a class matching this text")
+    parser.add_argument("--add", action="store_true",
+                        help="add this run's people to the existing sheet instead of starting a new one")
     parser.add_argument("--debug", action="store_true", help="save the pages read in OUT/debug/")
     args = parser.parse_args()
 
     friends = list(args.friends)
     if args.friends_file:
-        with open(args.friends_file, encoding="utf-8") as f:
+        path = args.friends_file
+        if not os.path.exists(path) and os.path.exists(os.path.join(os.path.expanduser("~"), path)):
+            path = os.path.join(os.path.expanduser("~"), path)
+        try:
+            f = open(path, encoding="utf-8")
+        except OSError as exc:
+            sys.exit(f"Can't read the friends file {path}: {exc.strerror}")
+        with f:
             friends += [line.strip() for line in f if line.strip() and not line.startswith("#")]
     if not friends:
         print("No friends given: the sheet will only contain your own schedule.")
+    friends = list(dict.fromkeys(friends))  # same name twice: read once
     if len(friends) > 40:
-        sys.exit("That's a lot of people: this script is meant for a list of friends (40 at most).")
+        sys.exit(f"{len(friends)} friends: one run reads at most 40, so that Schoology doesn't flag your account.\n"
+                 "Split them into several files and run once per file, adding --add from the second run on\n"
+                 "(see --help, LOTS OF NAMES).")
 
     link = args.link if args.link.startswith("http") else "https://" + args.link
     debug_dir = os.path.join(args.out, "debug") if args.debug else None
@@ -349,6 +435,13 @@ def main():
     except ScrapeError as exc:
         sys.exit(f"Error: {exc}")
 
+    if args.add:
+        previous = load_people(args.out)
+        if previous:
+            print(f"\nAdding to the existing sheet ({len(previous)} people already in it).")
+        merged = dict(previous)
+        merged.update(people)  # this run's data replaces older data for the same person
+        people = merged
     build(people, args.out, args.find)
     if problems:
         print("\nCould not get everything:")

@@ -47,6 +47,35 @@ sudo yunohost app upgrade server-manager -u https://github.com/GZPlaz/server-man
 
 (Run upgrades from the YunoHost admin interface or a real SSH session, not from the app's own terminal: upgrading restarts the app, which ends its terminal sessions.)
 
+## Schoology schedule script
+
+A built-in script (Scripts tab › Built-in scripts › `schoology-schedule.py`) that logs in to Schoology as you and builds a schedule sheet for you and the friends you list, from the course lists on their profiles. Tap **Help** next to it for the complete guide.
+
+**Running it.** Fill its *Arguments* field and tap **Run**, then type your Schoology password in the command field under the terminal (hidden, never saved):
+
+```
+https://myschool.schoology.com my.name "Alex Kim" "Sam Lee"
+```
+
+- Names are as shown in Schoology, in quotes when they contain a space. A profile link (`https://myschool.schoology.com/user/123456/info`) works too, and is the way to go when several people share a name.
+- Add `--find chem` to see who takes a matching course, period by period — handy before changing schedules.
+- The results are in `~/schedules/` (`/root/schedules` with full access): `master_schedule.csv` (one row per person, one column per period; courses without "Period N" in their section go in "Other courses") and `classes.csv` (who from your list is in each class). Open them in the editor, or download them for Excel / Google Sheets.
+
+**Lots of names.**
+
+1. Create a text file with one name (or profile link) per line, e.g. `/root/friends.txt` with *New file* in the file manager. Lines starting with `#` are ignored.
+2. Use `--friends-file friends.txt` instead of typing the names (the file is looked for as given, then in your home folder).
+3. One run reads at most 40 friends (about one page per second, so that Schoology doesn't flag your account). For more, split them into several files and build one sheet in batches:
+   ```
+   https://myschool.schoology.com my.name --friends-file friends1.txt
+   https://myschool.schoology.com my.name --friends-file friends2.txt --add
+   https://myschool.schoology.com my.name --friends-file friends3.txt --add
+   ```
+   `--add` keeps everyone already in the sheet and adds or updates this run's people; without it, a run starts a new sheet. It's also how you update one friend who changed classes: `... "Alex Kim" --add`.
+4. Names that can't be found are listed at the end of the run: fix their spelling or use their profile link.
+
+**If something goes wrong:** "Login failed" means a wrong username or password (schools that log in through Google or Microsoft can't be used); "no course list found" means the profile doesn't show its courses to you; for anything else, run again with `--debug` and look at (or send) the pages saved in `~/schedules/debug/`.
+
 ## Security
 
 With full access, whoever can use this app effectively has root access to your server. Therefore:
