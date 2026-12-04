@@ -327,7 +327,7 @@ class Finder:
                     break
         self.members_note = f"members of your {len(self.my_course_ids)} courses: {len(self.members)} people found"
         if failures:
-            self.members_note += f" ({len(failures)} page{"s" if len(failures) > 1 else ""} couldn't be read, e.g. {failures[0]})"
+            self.members_note += f" ({len(failures)} page{'s' if len(failures) > 1 else ''} couldn't be read, e.g. {failures[0]})"
 
     def find(self, name):
         """Return (uid, display name) for a name, a profile link or a user id."""
