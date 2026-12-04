@@ -140,21 +140,29 @@ class Session:
             "Accept": "text/html,application/xhtml+xml",
             "Referer": self.base + "/",
         })
-        try:
-            with self.opener.open(req, timeout=30) as res:
-                text = res.read().decode(res.headers.get_content_charset() or "utf-8", "replace")
-                final = res.geturl()
-        except urllib.error.HTTPError as exc:
-            text = exc.read().decode("utf-8", "replace")
-            final = url
-            if exc.code == 429:
-                raise ScrapeError("Schoology says too many requests: wait a while before trying again.")
-            if exc.code >= 500:
-                raise ScrapeError(f"Schoology error {exc.code} on {url}")
-        except urllib.error.URLError as exc:
-            raise ScrapeError(f"Could not reach {url}: {exc.reason}")
-        finally:
-            self.last = time.monotonic()
+        # Network hiccups (timeouts, dropped connections) are retried a few times
+        for attempt in range(4):
+            try:
+                with self.opener.open(req, timeout=30) as res:
+                    text = res.read().decode(res.headers.get_content_charset() or "utf-8", "replace")
+                    final = res.geturl()
+                break
+            except urllib.error.HTTPError as exc:
+                text = exc.read().decode("utf-8", "replace")
+                final = url
+                if exc.code == 429:
+                    raise ScrapeError("Schoology says too many requests: wait a while before trying again.")
+                if exc.code >= 500 and attempt == 3:
+                    raise ScrapeError(f"Schoology error {exc.code} on {url}")
+                if exc.code < 500:
+                    break
+            except (urllib.error.URLError, OSError) as exc:  # includes timeouts and SSL errors
+                if attempt == 3:
+                    reason = getattr(exc, "reason", exc)
+                    raise ScrapeError(f"Could not reach {url} after 4 tries: {reason}")
+            finally:
+                self.last = time.monotonic()
+            time.sleep(3 * (attempt + 1))
         if self.debug_dir:
             self.count += 1
             name = re.sub(r"[^a-zA-Z0-9]+", "_", urllib.parse.urlparse(final).path).strip("_") or "home"
@@ -276,6 +284,7 @@ class Finder:
         self.my_uid = my_uid
         self.my_course_ids = my_course_ids
         self.members = None  # {uid: name}, from the course member lists
+        self.members_note = "members of your courses: not read"
         self.notes = []
 
     def _note(self, what, text, count):
@@ -297,10 +306,15 @@ class Finder:
 
     def _load_members(self):
         self.members = {}
+        failures = []
         for cid in self.my_course_ids:
             for path in (f"/enrollments/edit/members/course/{cid}/ajax?ss=&p=1",
                          f"/course/{cid}/members", f"/course/{cid}/enrollments"):
-                _, text = self.session.request(path)
+                try:
+                    _, text = self.session.request(path)
+                except ScrapeError as exc:  # one course failing doesn't stop the others
+                    failures.append(str(exc))
+                    continue
                 if text.lstrip().startswith("{"):
                     try:
                         data = json.loads(text)
@@ -312,6 +326,8 @@ class Finder:
                     self.members.update(dict(people))
                     break
         self.members_note = f"members of your {len(self.my_course_ids)} courses: {len(self.members)} people found"
+        if failures:
+            self.members_note += f" ({len(failures)} page{"s" if len(failures) > 1 else ""} couldn't be read, e.g. {failures[0]})"
 
     def find(self, name):
         """Return (uid, display name) for a name, a profile link or a user id."""
