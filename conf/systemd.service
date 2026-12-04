@@ -11,6 +11,7 @@ Environment="SM_HOST=127.0.0.1"
 Environment="SM_PORT=__PORT__"
 Environment="SM_ROOT=__ROOT_PATH__"
 Environment="SM_TERMINAL=__TERMINAL_ENABLED__"
+Environment="SM_SCRIPTS_DIR=__DATA_DIR__/scripts"
 ExecStart=/usr/bin/python3 -E -s __INSTALL_DIR__/server.py
 Restart=on-failure
 RestartSec=5

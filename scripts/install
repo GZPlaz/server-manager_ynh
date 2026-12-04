@@ -27,6 +27,7 @@ _install_app_files
 ynh_script_progression "Adding system configurations related to $app..."
 
 _set_run_user
+_setup_scripts_dir
 
 ynh_config_add_nginx
 

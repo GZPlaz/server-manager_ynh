@@ -16,6 +16,7 @@ A web file manager and terminal for your [YunoHost](https://yunohost.org) server
 - Filter the current folder as you type, press Enter to search all subfolders (wildcards like `*.conf` work)
 - Image preview, right-click menus, keyboard shortcuts, light/dark theme, mobile friendly
 - **Web terminal**: a real shell in the browser (like SSH), in a resizable/maximizable panel. Full-screen programs such as `nano`, `vim`, `htop` or `less` work, as do colors, Ctrl+C and tab completion. "Open terminal here" on any folder, and a bar of special keys (Esc, Tab, Ctrl, arrows, ^C…) on touch devices such as iPads
+- **Saved scripts** (the Scripts tab): write scripts in the code editor, keep them on the server and run them with one tap, with optional arguments. They run in the terminal, so their output is shown live and they can ask questions. "Run in terminal" on any file of the list (and the Run button of the editor) runs a shell or Python file directly
 - Audit log of every change, with the YunoHost user who made it
 
 ## Installation

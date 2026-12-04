@@ -15,6 +15,10 @@ If the terminal can't connect with a WebSocket (some proxies, VPNs or browsers b
 
 Upgrading or restarting the app ends the open terminal sessions: run `yunohost app upgrade` from the admin interface or a real SSH session rather than from the app's own terminal.
 
+### Saved scripts
+
+The Scripts tab keeps scripts in `/home/yunohost.app/__APP__/scripts/` (readable only by the user the app runs as, and included in the app's backups). They run in the web terminal, with the same rights as the terminal (root with full access), so they follow the **Terminal** permission: users without it can't see or run them. Saving, renaming, deleting and running scripts is recorded in the audit log.
+
 ### Changing the managed folder or the access level
 
 Go to Applications > Server Manager > Configuration in the YunoHost admin interface, or use the command line:

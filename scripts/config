@@ -13,6 +13,7 @@ source /usr/share/yunohost/helpers
 
 install_dir=$(ynh_app_setting_get --key=install_dir)
 port=$(ynh_app_setting_get --key=port)
+data_dir=$(ynh_app_setting_get --key=data_dir)
 
 #=================================================
 # SPECIFIC VALIDATORS FOR TOML SHORT KEYS
@@ -34,6 +35,7 @@ ynh_app_config_apply() {
     _ynh_app_config_apply
 
     _set_run_user
+    _setup_scripts_dir
     ynh_config_add_systemd
     ynh_systemctl --service="$app" --action="restart" --wait_until="listening on"
 }

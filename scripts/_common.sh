@@ -47,3 +47,10 @@ _install_app_files() {
     chown -R "root:$app" "$install_dir"
     chmod -R u=rwX,g=rX,o= "$install_dir"
 }
+
+# Folder of the saved scripts, private to the user the service runs as
+_setup_scripts_dir() {
+    mkdir -p "$data_dir/scripts"
+    chown -R "$run_user:$run_user" "$data_dir/scripts"
+    chmod 700 "$data_dir/scripts"
+}

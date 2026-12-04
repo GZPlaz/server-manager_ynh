@@ -56,6 +56,7 @@
     goto: '<path d="M4 6h10M4 12h16M4 18h10"/><path d="M17 4l3 2-3 2"/>',
     comment: '<path d="M7 4L5 20M15 4l-2 16M4 9h16M3 15h16"/>',
     wrap: '<path d="M4 6h16M4 12h13a3 3 0 0 1 0 6h-4"/><path d="M15 16l-2 2 2 2M4 18h5"/>',
+    play: '<path d="M7 5v14l11-7z"/>',
     code: '<path d="M8 7l-5 5 5 5M16 7l5 5-5 5M13 5l-2 14"/>',
   };
 
@@ -1691,7 +1692,18 @@
   // Kept for the existing keyboard shortcut: Esc goes back to the files
   const closeEditor = hideEditor;
 
-  async function openEditor(path) {
+  // Name shown on a tab: saved scripts are kept outside of the file tree
+  const tabLabel = (tab) => tab.script || baseName(tab.path);
+
+  function readForEditor(path, script) {
+    if (!script) return api('GET', 'read', { params: { path } });
+    return api('GET', 'terminal/scripts/read', { params: { name: script } }).then((r) => ({
+      path, content: r.content, encoding: 'utf-8', eol: 'lf', mtime_ns: r.mtime_ns, size: r.size,
+      writable: true, realPath: r.path,
+    }));
+  }
+
+  async function openEditor(path, script = null) {
     // Only the most recently requested file may take the editor: an earlier,
     // slower request must not replace it when it finishes
     const seq = ++ED.openSeq;
@@ -1703,7 +1715,7 @@
     }
     let d;
     try {
-      [d] = await Promise.all([api('GET', 'read', { params: { path } }), ensureEditorEngine()]);
+      [d] = await Promise.all([readForEditor(path, script), ensureEditorEngine()]);
     } catch (err) {
       if (err.data && err.data.code === 'binary') {
         const ok = await confirmBox('Binary file', `${baseName(path)} is not a text file and can't be edited here. Download it instead?`, 'Download');
@@ -1713,7 +1725,8 @@
       }
       return;
     }
-    const mode = detectLanguage(d.path, d.content);
+    let mode = detectLanguage(script || d.path, d.content);
+    if (script && mode === 'text/plain') mode = 'text/x-sh';
     const tab = {
       path: d.path,
       encoding: d.encoding,
@@ -1723,6 +1736,8 @@
       writable: d.writable,
       indent: detectIndent(d.content),
       mode,
+      script,
+      realPath: d.realPath || d.path,
       doc: ED.engine.newDoc(d.content, mode),
     };
     ED.engine.markClean(tab);
@@ -1750,7 +1765,7 @@
 
   async function closeTab(tab) {
     if (ED.engine.isDirty(tab)
-      && !(await confirmBox('Unsaved changes', `Close ${baseName(tab.path)} and discard your changes?`, 'Discard', true))) return;
+      && !(await confirmBox('Unsaved changes', `Close ${tabLabel(tab)} and discard your changes?`, 'Discard', true))) return;
     const i = ED.tabs.indexOf(tab);
     ED.tabs.splice(i, 1);
     if (ED.active === tab) {
@@ -1771,13 +1786,17 @@
         role: 'tab',
         title: tab.path,
         onclick: () => { if (tab !== ED.active) activateTab(tab); },
-      }, h('span', { class: 'ed-tab-name', text: baseName(tab.path) }),
+      }, h('span', { class: 'ed-tab-name', text: tabLabel(tab) }),
       h('button', { class: 'icon-btn', type: 'button', title: 'Close', onclick: (ev) => { ev.stopPropagation(); closeTab(tab); } }, icon('x')));
       return el;
     }));
     const active = tabs.querySelector('.active');
     if (active && active.scrollIntoView) active.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     if (ED.active) $('ed-lang').value = ED.active.mode;
+    const scriptTab = !!(ED.active && ED.active.script);
+    $('ed-download').classList.toggle('hidden', scriptTab);
+    $('ed-run').classList.toggle('hidden', !(S.info && S.info.terminal && ED.active
+      && (scriptTab || ED.active.mode === 'text/x-sh' || ED.active.mode === 'text/x-python')));
     $('ed-wrap').classList.toggle('on', ED.wrap);
     updateEditorStatus();
     updateToolbar();
@@ -1804,7 +1823,7 @@
       tab.eol.toUpperCase(),
       tab.indent === '\t' ? 'Tabs' : `Spaces: ${tab.indent.length}`,
     ];
-    status.replaceChildren(...parts.map((p) => h('span', { text: p })), h('span', { class: 'spacer' }), h('span', { text: tab.path }));
+    status.replaceChildren(...parts.map((p) => h('span', { text: p })), h('span', { class: 'spacer' }), h('span', { text: tab.script ? `Script: ${tab.realPath}` : tab.path }));
     if (!tab.writable) status.prepend(h('span', { class: 'ro', text: 'Read-only' }));
   }
 
@@ -1812,21 +1831,24 @@
     if (!tab) return false;
     const content = ED.engine.value(tab);
     try {
-      const r = await api('POST', 'write', {
-        body: { path: tab.path, content, encoding: tab.encoding, eol: tab.eol, expected_mtime_ns: tab.mtime, force },
-      });
+      const r = tab.script
+        ? await api('POST', 'terminal/scripts/save', { body: { name: tab.script, content } })
+        : await api('POST', 'write', {
+          body: { path: tab.path, content, encoding: tab.encoding, eol: tab.eol, expected_mtime_ns: tab.mtime, force },
+        });
       tab.mtime = r.mtime_ns;
       tab.size = r.size;
       // Only mark as saved what was actually sent (the user may have typed meanwhile)
       if (ED.engine.value(tab) === content) ED.engine.markClean(tab);
       updateDirtyState();
-      toast(`Saved ${baseName(tab.path)}`, 'ok');
+      toast(`Saved ${tabLabel(tab)}`, 'ok');
+      if (tab.script) loadScripts();
       logMsg('ok', `Saved ${tab.path} (${fmtSize(r.size)})`);
       return true;
     } catch (err) {
       if (err.status === 409 && err.data.code === 'modified') {
         const ok = await confirmBox('File changed on the server',
-          `${baseName(tab.path)} was modified on the server after you opened it. Overwrite those changes with your version?`, 'Overwrite', true);
+          `${tabLabel(tab)} was modified on the server after you opened it. Overwrite those changes with your version?`, 'Overwrite', true);
         if (ok) return saveEditor(true, tab);
         return false;
       }
@@ -1840,12 +1862,12 @@
     if (ED.engine.isDirty(tab)
       && !(await confirmBox('Unsaved changes', 'Reload the file from the server and discard your changes?', 'Reload', true))) return;
     try {
-      const d = await api('GET', 'read', { params: { path: tab.path } });
+      const d = await readForEditor(tab.path, tab.script);
       Object.assign(tab, { encoding: d.encoding, eol: d.eol, mtime: d.mtime_ns, size: d.size, writable: d.writable });
       ED.engine.setValue(tab, d.content);
       ED.engine.markClean(tab);
       renderEditor();
-      toast(`Reloaded ${baseName(tab.path)}`);
+      toast(`Reloaded ${tabLabel(tab)}`);
     } catch (err) {
       fail(err, 'Could not reload');
     }
@@ -1912,6 +1934,7 @@
       lang,
       sep(),
       tool('ed-reload', 'refresh', 'Reload', 'Reload the file from the server', () => reloadTab()),
+      tool('ed-run', 'play', 'Run', 'Save, then run in the terminal', runActiveTab),
       tool('ed-download', 'download', 'Download', 'Download this file', () => ED.active && downloadPaths([ED.active.path])),
     );
     $('ed-files').addEventListener('click', hideEditor);
@@ -2236,6 +2259,10 @@
         termStatus(`Connected to ${S.info.hostname} as ${S.info.running_as}` + (conn.kind === 'http' ? ' (compatibility mode)' : ''), 'on');
         logMsg('ok', `Terminal session opened in ${dir}` + (conn.kind === 'http' ? ' (over HTTP)' : ''));
         termSend({ type: 'resize', cols: T.term.cols, rows: T.term.rows });
+        if (T.pending) {
+          termSend({ type: 'input', data: T.pending + '\r' });
+          T.pending = null;
+        }
         T.term.focus();
       },
       onData(bytes) {
@@ -2373,6 +2400,129 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Saved scripts: kept in the app's data folder, edited in the editor and run
+  // in the terminal (so they can be interactive and their output is visible)
+  // ---------------------------------------------------------------------------
+
+  const SCRIPT_TEMPLATE = '#!/bin/bash\n# Runs as the terminal user. Stop at the first error:\nset -e\n\necho "Hello from $(hostname)"\n';
+
+  // Type a command in the terminal, opening a session first if needed
+  async function runInTerminal(command) {
+    T.pending = command;
+    await openTerminal();
+    if (T.connected && T.pending) {
+      termSend({ type: 'input', data: T.pending + '\r' });
+      T.pending = null;
+    }
+  }
+
+  function runFile(e) {
+    const path = shellQuote(systemPath(e.path));
+    const executable = (parseInt(e.mode, 8) & 0o111) !== 0;
+    logMsg('info', `Running ${e.path} in the terminal`);
+    runInTerminal(executable ? path : `bash ${path}`);
+  }
+
+  async function runScript(name, args = '') {
+    try {
+      const list = await api('GET', 'terminal/scripts/list');
+      const item = list.scripts.find((i) => i.name === name);
+      if (!item) throw new Error(`The script ${name} doesn't exist anymore`);
+      await api('POST', 'terminal/scripts/run', { body: { name, args } });
+      logMsg('info', `Running script ${name}${args ? ' ' + args : ''}`);
+      runInTerminal(shellQuote(item.path) + (args.trim() ? ' ' + args.trim() : ''));
+    } catch (err) {
+      fail(err, 'Could not run the script');
+    }
+  }
+
+  async function runActiveTab() {
+    const tab = ED.active;
+    if (!tab) return;
+    if (ED.engine.isDirty(tab) && !(await saveEditor())) return;
+    hideEditor();
+    if (tab.script) runScript(tab.script);
+    else {
+      const interpreter = tab.mode === 'text/x-python' ? 'python3' : 'bash';
+      logMsg('info', `Running ${tab.path} in the terminal`);
+      runInTerminal(`${interpreter} ${shellQuote(systemPath(tab.path))}`);
+    }
+  }
+
+  let scriptsSeq = 0;
+  async function loadScripts() {
+    const list = $('scripts-list');
+    const seq = ++scriptsSeq;
+    try {
+      const r = await api('GET', 'terminal/scripts/list');
+      if (seq !== scriptsSeq) return; // a newer refresh is on its way
+      // Keep the arguments already typed when the list is refreshed
+      const typed = new Map([...list.querySelectorAll('li[data-name]')].map((li) => [li.dataset.name, li.querySelector('.s-args').value]));
+      $('scripts-dir').textContent = `Saved in ${r.dir}`;
+      list.replaceChildren(...r.scripts.map((item) => {
+        const args = h('input', { class: 's-args', type: 'text', placeholder: 'Arguments (optional)', spellcheck: 'false', autocapitalize: 'off', autocorrect: 'off' });
+        args.value = typed.get(item.name) || '';
+        args.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') runScript(item.name, args.value); });
+        return h('li', { dataset: { name: item.name } },
+          h('span', { class: 's-name', text: item.name }),
+          h('span', { class: 's-meta', text: `${fmtSize(item.size)} · ${fmtDate(item.mtime)}` }),
+          args,
+          h('button', { class: 'btn primary', type: 'button', text: 'Run', onclick: () => runScript(item.name, args.value) }),
+          h('button', { class: 'btn', type: 'button', text: 'Edit', onclick: () => openEditor('script:' + item.name, item.name) }),
+          h('button', { class: 'btn', type: 'button', text: 'Rename', onclick: () => renameScript(item.name) }),
+          h('button', { class: 'btn', type: 'button', text: 'Delete', onclick: () => deleteScript(item.name) }));
+      }));
+      if (!r.scripts.length) {
+        list.append(h('li', { class: 'empty-note', text: 'No scripts yet. Tap “New script” to write one, then run it with one tap.' }));
+      }
+    } catch (err) {
+      list.replaceChildren(h('li', { class: 'empty-note', text: 'Could not load the scripts: ' + err.message }));
+    }
+  }
+
+  async function newScript() {
+    const name = await promptBox('New script', 'Script name', 'my-script.sh', { okLabel: 'Create', selectBase: true });
+    if (!name) return;
+    try {
+      await api('POST', 'terminal/scripts/save', { body: { name, content: SCRIPT_TEMPLATE, create: true } });
+      logMsg('ok', `Created script ${name}`);
+      loadScripts();
+      openEditor('script:' + name, name);
+    } catch (err) {
+      fail(err, 'Could not create the script');
+    }
+  }
+
+  async function renameScript(name) {
+    const newName = await promptBox('Rename script', `New name for “${name}”`, name, { okLabel: 'Rename', selectBase: true });
+    if (!newName || newName === name) return;
+    try {
+      await api('POST', 'terminal/scripts/rename', { body: { name, new_name: newName } });
+      const tab = ED.tabs.find((t) => t.script === name);
+      if (tab) { tab.script = newName; tab.path = 'script:' + newName; }
+      loadScripts();
+    } catch (err) {
+      fail(err, 'Could not rename the script');
+    }
+  }
+
+  async function deleteScript(name) {
+    if (!(await confirmBox('Delete script?', `Delete the script “${name}”? This can't be undone.`, 'Delete', true))) return;
+    try {
+      await api('POST', 'terminal/scripts/delete', { body: { name } });
+      logMsg('ok', `Deleted script ${name}`);
+      loadScripts();
+    } catch (err) {
+      fail(err, 'Could not delete the script');
+    }
+  }
+
+  function setupScripts() {
+    $('script-new').addEventListener('click', newScript);
+    $('script-refresh').addEventListener('click', loadScripts);
+  }
+
+  // ---------------------------------------------------------------------------
   // Context menu
   // ---------------------------------------------------------------------------
 
@@ -2421,6 +2571,7 @@
       { icon: 'paste', label: one && isDirLike(one) ? 'Paste into folder' : 'Paste', disabled: !S.clipboard || (!(one && isDirLike(one)) && S.search), kbd: 'Ctrl+V', run: () => paste(one && isDirLike(one) ? one.path : S.cwd) },
       { icon: 'rename', label: 'Rename', disabled: !one, kbd: 'F2', run: () => renameEntry(one) },
       { icon: 'link', label: 'Copy path', disabled: !one, run: () => copyPathToClipboard(one.path) },
+      { icon: 'play', label: 'Run in terminal', hidden: !(S.info && S.info.terminal && one && isFileLike(one)), run: () => runFile(one) },
       { icon: 'terminal', label: 'Open terminal here', hidden: !(S.info && S.info.terminal && one && isDirLike(one)), run: () => openTerminal(one.path) },
       'sep',
       { icon: 'lock', label: 'Permissions…', run: () => chmodDialog(sel) },
@@ -2754,7 +2905,8 @@
 
   function switchTab(name) {
     document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.tab === name));
-    for (const tab of ['transfers', 'log', 'terminal']) {
+    if (name === 'scripts') loadScripts();
+    for (const tab of ['transfers', 'log', 'scripts', 'terminal']) {
       $('panel-' + tab).classList.toggle('hidden', name !== tab);
     }
     $('btn-clear-transfers').classList.toggle('hidden', name !== 'transfers');
@@ -2820,6 +2972,7 @@
     $('btn-max-bottom').addEventListener('click', () => toggleMaxBottom());
     setupBottomResizer();
     setupTerminal();
+    setupScripts();
     document.querySelector('.brand-logo').append(icon('logo'));
 
     $('btn-back').addEventListener('click', () => history.back());
@@ -2926,6 +3079,7 @@
     document.title = `Server Manager · ${S.info.hostname}`;
     $('status-version').textContent = `v${S.info.version}`;
     $('tab-terminal').classList.toggle('hidden', !S.info.terminal);
+    $('tab-scripts').classList.toggle('hidden', !S.info.scripts);
     updateToolbar();
     logMsg('info', `Connected as ${S.info.user}. Managing ${S.info.root} as system user ${S.info.running_as}.`);
     renderBookmarks();

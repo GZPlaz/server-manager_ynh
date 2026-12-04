@@ -668,3 +668,15 @@ dialog.modal.fallback:not([open]) { display: none; }
 
 .tool.primary-tool { background: var(--accent); color: var(--accent-text); font-weight: 600; }
 .tool.primary-tool:hover:not(:disabled) { background: var(--accent); filter: brightness(1.08); }
+
+/* ---------- saved scripts ---------- */
+.scripts { list-style: none; margin: 0; padding: 0; }
+.scripts li {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 6px 12px; border-bottom: 1px solid var(--border);
+}
+.scripts .s-name { font: 600 13px var(--mono); min-width: 120px; }
+.scripts .s-meta { color: var(--muted); font-size: 12px; }
+.scripts .s-args { flex: 1; min-width: 120px; padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel-2); font: 13px var(--mono); }
+.scripts .btn { padding: 4px 10px; }
+.scripts .empty-note { display: block; color: var(--muted); padding: 14px 12px; border: 0; }

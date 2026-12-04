@@ -38,6 +38,7 @@ class ServerTestCase(unittest.TestCase):
         cls.terminal = server.TerminalManager(enabled=True, mode="direct")
         server.Handler.api = server.Api(server.FileSystem(cls.root), cls.terminal)
         server.Handler.load_static()
+        server.Handler.scripts_dir = os.path.join(cls.tmp, "scripts")
         cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         cls.httpd.daemon_threads = True
         cls.port = cls.httpd.server_address[1]
@@ -580,6 +581,32 @@ class ServerTestCase(unittest.TestCase):
             terminal.DEFAULT_PATH = original
             shutil.rmtree(bindir)
         self.assertEqual(manager.mode, "direct")
+
+    def test_scripts(self):
+        status, data = self.post("terminal/scripts/save", {"name": "hello.sh", "content": "#!/bin/sh\r\necho hi\r\n", "create": True})
+        self.assertEqual(status, 200, data)
+        path = data["path"]
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o700)
+        with open(path) as f:
+            self.assertEqual(f.read(), "#!/bin/sh\necho hi\n")
+        self.assertEqual(self.post("terminal/scripts/save", {"name": "hello.sh", "content": "x", "create": True})[0], 409)
+        status, data = self.get("terminal/scripts/list")
+        self.assertEqual([i["name"] for i in data["scripts"]], ["hello.sh"])
+        status, data = self.get("terminal/scripts/read", name="hello.sh")
+        self.assertIn("echo hi", data["content"])
+        self.assertEqual(self.post("terminal/scripts/save", {"name": "hello.sh", "content": "echo bye\n"})[0], 200)
+        for bad in ("../evil", ".hidden", "a/b", ""):
+            self.assertEqual(self.post("terminal/scripts/save", {"name": bad, "content": "x"})[0], 400, bad)
+        self.assertEqual(self.post("terminal/scripts/rename", {"name": "hello.sh", "new_name": "bye.sh"})[0], 200)
+        self.assertEqual(self.post("terminal/scripts/run", {"name": "bye.sh", "args": "-v"})[0], 200)
+        self.assertEqual(self.post("terminal/scripts/delete", {"name": "bye.sh"})[0], 200)
+        self.assertEqual(self.get("terminal/scripts/list")[1]["scripts"], [])
+        # Scripts follow the terminal: disabled terminal, no scripts
+        self.terminal.enabled = False
+        try:
+            self.assertEqual(self.get("terminal/scripts/list")[0], 403)
+        finally:
+            self.terminal.enabled = True
 
     def test_terminal_requires_same_origin(self):
         sock, status = self.ws_connect(origin="https://evil.example")

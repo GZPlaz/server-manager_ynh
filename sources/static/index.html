@@ -71,6 +71,7 @@
     <div class="tabs" role="tablist">
       <button class="tab active" data-tab="transfers" role="tab">Transfers <span class="badge hidden" id="transfer-count"></span></button>
       <button class="tab" data-tab="log" role="tab">Message log</button>
+      <button class="tab hidden" data-tab="scripts" role="tab" id="tab-scripts">Scripts</button>
       <button class="tab hidden" data-tab="terminal" role="tab" id="tab-terminal">Terminal <span class="dot hidden" id="term-dot"></span></button>
       <span class="spacer"></span>
       <button class="link-btn" id="btn-clear-transfers">Clear finished</button>
@@ -81,6 +82,15 @@
       <div class="transfers" id="transfers"><div class="muted pad">No transfers yet. Upload with the toolbar or drag &amp; drop files onto the list.</div></div>
     </div>
     <div class="tab-panel hidden" id="panel-log"><ol class="log" id="log"></ol></div>
+    <div class="tab-panel hidden" id="panel-scripts">
+      <div class="term-bar">
+        <span class="term-status" id="scripts-dir"></span>
+        <span class="spacer"></span>
+        <button class="link-btn" id="script-new" type="button">New script</button>
+        <button class="link-btn" id="script-refresh" type="button">Refresh</button>
+      </div>
+      <ul class="scripts" id="scripts-list"></ul>
+    </div>
     <div class="tab-panel hidden" id="panel-terminal">
       <div class="term-bar">
         <span class="term-status" id="term-status">Not connected</span>

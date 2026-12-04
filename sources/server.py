@@ -37,7 +37,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 from terminal import TerminalError, TerminalManager, WebSocket, accept_key, clamp
 
-VERSION = "1.2.2"
+VERSION = "1.3.0"
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
@@ -358,6 +358,7 @@ class Api:
             "max_edit_size": MAX_EDIT_SIZE,
             "terminal": self.terminal.enabled,
             "terminal_mode": self.terminal.mode,
+            "scripts": bool(Handler.scripts_dir) and self.terminal.enabled,
         }
 
     def list(self, req):
@@ -1273,10 +1274,88 @@ class Handler(BaseHTTPRequestHandler):
         self.api.terminal.run_websocket(WebSocket(self.rfile, self.connection), session)
         self._terminal_closed(req, session)
 
+    # ---- saved scripts (run in the terminal) -------------------------------
+
+    scripts_dir = None
+
+    def _script_path(self, name):
+        name = valid_name(name)
+        if name.startswith("."):
+            raise ApiError(400, "Script names can't start with a dot")
+        return os.path.join(self.scripts_dir, name)
+
+    def serve_scripts(self, action, req):
+        if not self.scripts_dir:
+            raise ApiError(404, "Scripts are not available")
+        os.makedirs(self.scripts_dir, mode=0o700, exist_ok=True)
+        if action == "list":
+            items = []
+            for de in os.scandir(self.scripts_dir):
+                if de.is_file() and not de.name.startswith("."):
+                    st = de.stat()
+                    items.append({"name": de.name, "size": st.st_size, "mtime": int(st.st_mtime),
+                                  "path": de.path})
+            items.sort(key=lambda i: i["name"].lower())
+            return {"dir": self.scripts_dir, "scripts": items}
+        if action == "read":
+            path = self._script_path(req.arg("name"))
+            with open(path, "rb") as f:
+                raw = f.read(MAX_EDIT_SIZE + 1)
+            if len(raw) > MAX_EDIT_SIZE:
+                raise ApiError(413, "Script too large to edit")
+            st = os.stat(path)
+            return {"name": os.path.basename(path), "path": path, "content": raw.decode("utf-8", "replace"),
+                    "mtime_ns": str(st.st_mtime_ns), "size": st.st_size}
+        body = req.json()
+        if action == "save":
+            path = self._script_path(body.get("name"))
+            content = body.get("content")
+            if not isinstance(content, str):
+                raise ApiError(400, "Missing content")
+            if body.get("create") and os.path.lexists(path):
+                raise ApiError(409, "A script with this name already exists", code="exists")
+            data = content.replace("\r\n", "\n").encode("utf-8")
+            fd, tmp = tempfile.mkstemp(dir=self.scripts_dir, prefix=".sm-script-")
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+                os.chmod(tmp, 0o700)
+                os.replace(tmp, path)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+            st = os.stat(path)
+            req.audit("script-save", path)
+            return {"name": os.path.basename(path), "path": path, "mtime_ns": str(st.st_mtime_ns), "size": st.st_size}
+        if action == "rename":
+            src = self._script_path(body.get("name"))
+            dst = self._script_path(body.get("new_name"))
+            if os.path.lexists(dst):
+                raise ApiError(409, "A script with this name already exists", code="exists")
+            os.rename(src, dst)
+            req.audit("script-rename", f"{src} -> {dst}")
+            return {"name": os.path.basename(dst), "path": dst}
+        if action == "delete":
+            path = self._script_path(body.get("name"))
+            os.unlink(path)
+            req.audit("script-delete", path)
+            return {"ok": True}
+        if action == "run":  # only logged: the script runs in the user's terminal session
+            req.audit("script-run", f"{self._script_path(body.get('name'))} {body.get('args') or ''}".strip())
+            return {"ok": True}
+        raise ApiError(404, "Not found")
+
     def serve_terminal_http(self, path, req):
         """Terminal over plain HTTP requests, for when WebSockets don't get through."""
         terminal = self.api.terminal
         action = path[len("/api/terminal/"):]
+        if action.startswith("scripts/"):
+            if not terminal.enabled:
+                raise ApiError(403, "The terminal is disabled in the app configuration")
+            return self.serve_scripts(action[len("scripts/"):], req)
         if action == "open":
             body = req.json()
             session = self._terminal_open(req, body.get("cwd"), body.get("rows"), body.get("cols"))
@@ -1347,6 +1426,7 @@ def main():
     terminal.self_test()
     Handler.api = Api(FileSystem(root, inherit_owner=inherit_owner), terminal)
     Handler.user_header = os.environ.get("SM_USER_HEADER", "YNH_USER")
+    Handler.scripts_dir = os.environ.get("SM_SCRIPTS_DIR") or None
     Handler.load_static()
 
     server = ThreadingHTTPServer((host, port), Handler)

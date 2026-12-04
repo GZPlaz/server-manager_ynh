@@ -19,6 +19,9 @@ ynh_print_info "Declaring files to be backed up..."
 
 ynh_backup "$install_dir"
 
+# The saved scripts
+ynh_backup "$data_dir"
+
 #=================================================
 # BACKUP SYSTEM CONFIGURATION
 #=================================================
