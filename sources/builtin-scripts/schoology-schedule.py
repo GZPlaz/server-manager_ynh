@@ -249,27 +249,91 @@ def my_profile(session):
     return m.group(1)
 
 
-def find_user(session, name):
-    """Return (uid, display name) for a name, a profile link or a user id."""
-    m = re.search(r"/user/(\d+)", name) or re.fullmatch(r"\s*(\d{4,})\s*", name)
-    if m:
-        return m.group(1), None
-    _, text = session.request("/search/user?" + urllib.parse.urlencode({"s": name}))
-    results = []
-    for uid, label in re.findall(r'href="/user/(\d+)(?:/info)?"[^>]*>(.*?)</a>', text, re.S):
+def user_links(text, skip=()):
+    """(uid, name) pairs for the links to user profiles in a page."""
+    found = []
+    for uid, label in re.findall(r'href="(?:https?://[^"/]+)?/user/(\d+)(?:/[a-z]+)?/?"[^>]*>(.*?)</a>', text, re.S):
         label = " ".join(page_text(label))
-        if label and (uid, label) not in results:
-            results.append((uid, label))
-    exact = [r for r in results if r[1].lower() == name.lower()]
-    if exact:
-        return exact[0]
-    loose = [r for r in results if all(part in r[1].lower() for part in name.lower().split())]
-    if len(loose) == 1:
-        return loose[0]
-    if len(loose) > 1:
-        raise ScrapeError(f"several people match “{name}”: " + ", ".join(f"{l} (/user/{u})" for u, l in loose[:5])
-                          + ". Give their profile link instead.")
-    raise ScrapeError(f"nobody found for “{name}”. Check the spelling or give their profile link.")
+        if label and uid not in skip and (uid, label) not in found and len(label) < 80:
+            found.append((uid, label))
+    return found
+
+
+def name_matches(wanted, label):
+    w = wanted.lower().split()
+    l = label.lower().replace(",", " ").split()
+    return bool(w) and all(part in l for part in w)
+
+
+class Finder:
+    """Finds people: through Schoology's search, then among the members of
+    your own courses. Remembers what each attempt saw, to explain failures."""
+
+    SEARCH_PATHS = ("/search/user?s={q}", "/search/users?s={q}", "/search?s={q}&filter=user", "/search?s={q}")
+
+    def __init__(self, session, my_uid, my_course_ids):
+        self.session = session
+        self.my_uid = my_uid
+        self.my_course_ids = my_course_ids
+        self.members = None  # {uid: name}, from the course member lists
+        self.notes = []
+
+    def _note(self, what, text, count):
+        title = re.search(r"<title>(.*?)</title>", text or "", re.S)
+        title = " ".join(page_text(title.group(1))) if title else "no title"
+        self.notes.append(f"{what}: page “{title[:50]}”, {count} people links")
+
+    def _search(self, name):
+        for path in self.SEARCH_PATHS:
+            final, text = self.session.request(path.format(q=urllib.parse.quote(name)))
+            if "/login" in final and "/search" not in final:
+                continue
+            people = user_links(text, skip={self.my_uid})
+            self._note(path.replace("s={q}", "s=…").replace("?s=…", "", 1) if path.endswith("{q}") else path.replace("s={q}&", ""), text, len(people))
+            hits = [p for p in people if name_matches(name, p[1])]
+            if hits:
+                return hits
+        return []
+
+    def _load_members(self):
+        self.members = {}
+        for cid in self.my_course_ids:
+            for path in (f"/enrollments/edit/members/course/{cid}/ajax?ss=&p=1",
+                         f"/course/{cid}/members", f"/course/{cid}/enrollments"):
+                _, text = self.session.request(path)
+                if text.lstrip().startswith("{"):
+                    try:
+                        data = json.loads(text)
+                        text = data.get("html") or json.dumps(data) if isinstance(data, dict) else text
+                    except ValueError:
+                        pass
+                people = user_links(text, skip={self.my_uid})
+                if people:
+                    self.members.update(dict(people))
+                    break
+        self.members_note = f"members of your {len(self.my_course_ids)} courses: {len(self.members)} people found"
+
+    def find(self, name):
+        """Return (uid, display name) for a name, a profile link or a user id."""
+        m = re.search(r"/user/(\d+)", name) or re.fullmatch(r"\s*(\d{4,})\s*", name)
+        if m:
+            return m.group(1), None
+        self.notes = []
+        hits = self._search(name)
+        if not hits:
+            if self.members is None:
+                print("  (looking through the members of your courses, this takes a moment…)")
+                self._load_members()
+            hits = [(u, n) for u, n in self.members.items() if name_matches(name, n)]
+            self.notes.append(self.members_note + (", none matching" if not hits else ""))
+        exact = [h for h in hits if h[1].lower() == name.lower()]
+        if exact or len(hits) == 1:
+            return (exact or hits)[0]
+        if hits:
+            raise ScrapeError(f"several people match “{name}”: " + ", ".join(f"{l} (/user/{u})" for u, l in hits[:5])
+                              + ". Give their profile link instead.")
+        raise ScrapeError(f"nobody found for “{name}”. Check the spelling or give their profile link.\n"
+                          + "\n".join("      tried " + n for n in self.notes))
 
 
 def parse_courses(text):
@@ -295,19 +359,32 @@ def parse_courses(text):
             continue
         seen.add(key)
         p = PERIOD_RE.search(section) or PERIOD_RE.search(title)
-        courses.append({"course": title, "section": section, "period": f"Period {int(p.group(1))}" if p else OTHER})
+        courses.append({"id": m.group(1), "course": title, "section": section, "period": f"Period {int(p.group(1))}" if p else OTHER})
     return courses
 
 
+GENERIC_TITLES = {"courses", "course", "profile", "info", "schoology", "home", "user", "groups", "portfolios"}
+
+
+def profile_name(text):
+    """The person's name on a profile page (not a heading like "Courses")."""
+    candidates = re.findall(r'<h2[^>]*class="[^"]*page-title[^"]*"[^>]*>(.*?)</h2>', text, re.S)
+    candidates += re.findall(r"<title>(.*?)</title>", text, re.S)
+    for c in candidates:
+        for part in " ".join(page_text(c)).split("|"):
+            part = part.strip()
+            if part and part.lower() not in GENERIC_TITLES and len(part) < 80:
+                return part
+    return None
+
+
 def profile_courses(session, uid):
-    name = None
-    for path in (f"/user/{uid}/courses/list", f"/user/{uid}/courses", f"/user/{uid}/info"):
-        _, text = session.request(path)
-        if name is None:
-            m = re.search(r'<h2[^>]*class="[^"]*page-title[^"]*"[^>]*>(.*?)</h2>', text, re.S) \
-                or re.search(r"<title>(.*?)</title>", text, re.S)
-            if m:
-                name = " ".join(page_text(m.group(1))).split("|")[0].strip()
+    _, text = session.request(f"/user/{uid}/info")
+    name = profile_name(text)
+    for path in (f"/user/{uid}/courses/list", f"/user/{uid}/courses", None):
+        if path:
+            _, text = session.request(path)
+        name = name or profile_name(text)
         courses = parse_courses(text)
         if courses:
             return name, courses
@@ -417,12 +494,14 @@ def main():
     problems = []
     try:
         login(session, args.username, password)
-        me_name, my_courses = profile_courses(session, my_profile(session))
+        my_uid = my_profile(session)
+        me_name, my_courses = profile_courses(session, my_uid)
+        finder = Finder(session, my_uid, list(dict.fromkeys(c["id"] for c in my_courses)))
         people[me_name or "Me"] = my_courses
         print(f"  {me_name or 'Me'}: {len(my_courses)} courses")
         for friend in friends:
             try:
-                uid, display = find_user(session, friend)
+                uid, display = finder.find(friend)
                 name, courses = profile_courses(session, uid)
                 name = display or name or friend
                 if not courses:
@@ -448,7 +527,8 @@ def main():
         for p in problems:
             print(f"  {p}")
         if not args.debug:
-            print("Run again with --debug and send the files of the debug folder if this looks wrong.")
+            print("To see more, add --debug at the end of the Arguments field (not as a separate\n"
+                  "command) and run again: the pages read are saved in the debug folder.")
 
 
 if __name__ == "__main__":
