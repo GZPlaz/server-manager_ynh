@@ -1,173 +1,263 @@
 #!/usr/bin/env python3
-"""Build a master schedule sheet from Schoology.
+"""Build a schedule sheet for you and the friends you list, from Schoology.
 
-What it does
-------------
-1. Reads YOUR courses from Schoology with your personal API key, and the
-   member list of each of your courses (who you share each class with).
-2. Writes, in the output folder:
-   - my_schedule.csv     your own schedule, in a small format you can share
-   - master_schedule.csv one row per student, one column per period, saying
-                         which class each student has when (as far as known)
-   - shared_classes.csv  for each of your classes: who from the sheet is in it
-3. Optionally merges the my_schedule.csv files your friends send you
-   (--merge), so their whole schedule appears in the master sheet, not just
-   the classes you share. Each friend runs this script with their own key.
+It logs in to Schoology with your username and password, finds each friend
+you name, reads the course list shown on their profile (and yours), and
+writes:
 
-Your API key
-------------
-Open <your Schoology link>/api (for example https://myschool.schoology.com/api)
-while logged in, and copy the Consumer Key and Consumer Secret. The script
-asks for them when it starts (the secret isn't shown or saved). You can also
-set SCHOOLOGY_KEY and SCHOOLOGY_SECRET in the environment.
+  schedules/master_schedule.csv   one row per person, one column per period
+                                  ("Other courses" when no period is shown)
+  schedules/classes.csv           one row per class (course + section), with
+                                  who from the list is in it
+
+Two people are in the same class when the course and its section line are
+identical. A course goes in a period column when its section line says
+"Period N" (e.g. "Period 4 (B38901- 3)", "AChem Period 2").
 
 Examples
 --------
-  schoology-schedule.py https://myschool.schoology.com
-  schoology-schedule.py https://myschool.schoology.com --merge alex_schedule.csv sam_schedule.csv
-  schoology-schedule.py --only-merge alex_schedule.csv sam_schedule.csv my_schedule.csv
-  schoology-schedule.py https://myschool.schoology.com --find "chem"
+  schoology-schedule.py https://myschool.schoology.com myname "Alex Kim" "Sam Lee"
+  schoology-schedule.py https://myschool.schoology.com myname "Alex Kim" https://myschool.schoology.com/user/123456/info
+  schoology-schedule.py https://myschool.schoology.com myname --friends-file friends.txt --find chem
 
-Only shows information your own account can already see in Schoology.
+Your password is asked when the script starts (hidden) and is never saved.
+Use --debug to save the pages read, if something can't be found.
 """
 
 import argparse
 import csv
 import getpass
-import json
+import html
+import http.cookiejar
 import os
 import re
-import secrets
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from html.parser import HTMLParser
 
-API = "https://api.schoology.com/v1"
+USER_AGENT = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
+              "(KHTML, like Gecko) Version/17.0 Safari/605.1.15")
+DELAY = 1.0  # seconds between page loads, to stay gentle with Schoology
 
-# "Period 3", "Per. 3", "P3", "3rd period", "Block A"... in a section or course title
-PERIOD_PATTERNS = [
-    re.compile(r"\b(?:period|per\.?|pd\.?)\s*([0-9]+|[a-z])\b", re.I),
-    re.compile(r"\b([0-9]+)(?:st|nd|rd|th)\s+(?:period|per\.?|pd\.?)\b", re.I),
-    re.compile(r"\bblock\s*([0-9]+|[a-z])\b", re.I),
-    re.compile(r"(?:^|[\s(\-])p([0-9]+)\b", re.I),
-]
+PERIOD_RE = re.compile(r"\b(?:period|per\.?|pd\.?)\s*([0-9]{1,2})\b", re.I)
+OTHER = "Other courses"
 
 
-class SchoologyError(Exception):
+class ScrapeError(Exception):
     pass
 
 
-class Schoology:
-    """Minimal Schoology REST client (two-legged OAuth 1.0, PLAINTEXT over HTTPS)."""
+# ---------------------------------------------------------------------------
+# HTTP session
+# ---------------------------------------------------------------------------
 
-    def __init__(self, key, secret, base=API):
-        self.key = key
-        self.secret = secret
+class Session:
+    def __init__(self, base, debug_dir=None):
         self.base = base.rstrip("/")
+        self.jar = http.cookiejar.CookieJar()
+        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar))
+        self.debug_dir = debug_dir
+        self.count = 0
+        self.last = 0.0
 
-    def _auth(self):
-        params = {
-            "realm": "Schoology API",
-            "oauth_consumer_key": self.key,
-            "oauth_token": "",
-            "oauth_nonce": secrets.token_hex(8),
-            "oauth_timestamp": str(int(time.time())),
-            "oauth_signature_method": "PLAINTEXT",
-            "oauth_version": "1.0",
-            "oauth_signature": urllib.parse.quote(self.secret, safe="") + "%26",
-        }
-        return "OAuth " + ", ".join(f'{k}="{v}"' for k, v in params.items())
+    def url(self, path):
+        return path if path.startswith("http") else self.base + path
 
-    def get(self, path_or_url, params=None):
-        url = path_or_url if path_or_url.startswith("http") else self.base + path_or_url
-        if params:
-            url += ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
-        # Schoology answers some requests with redirects (e.g. /users/me): follow
-        # them ourselves, so that every request gets a fresh signature.
-        for _ in range(5):
-            req = urllib.request.Request(url, headers={"Authorization": self._auth(), "Accept": "application/json"})
-            try:
-                with _NO_REDIRECT.open(req, timeout=30) as res:
-                    return json.loads(res.read().decode("utf-8") or "null")
-            except urllib.error.HTTPError as exc:
-                if exc.code in (301, 302, 303, 307, 308) and exc.headers.get("Location"):
-                    url = urllib.parse.urljoin(url, exc.headers["Location"])
-                    continue
-                if exc.code in (401, 403):
-                    raise SchoologyError(
-                        "Schoology refused the API key (wrong key or secret?). Get them again from "
-                        "<your Schoology link>/api.")
-                if exc.code == 429:
-                    time.sleep(5)
-                    continue
-                raise SchoologyError(f"Schoology answered {exc.code} for {url}")
-            except urllib.error.URLError as exc:
-                raise SchoologyError(f"Could not reach Schoology: {exc.reason}")
-        raise SchoologyError(f"Too many redirects for {url}")
-
-    def get_all(self, path, key):
-        """Follow Schoology's paging ("links": {"next": ...})."""
-        items = []
-        data = self.get(path, {"start": 0, "limit": 200})
-        while data:
-            items.extend(data.get(key) or [])
-            nxt = (data.get("links") or {}).get("next")
-            data = self.get(nxt) if nxt else None
-        return items
+    def request(self, path, data=None):
+        wait = DELAY - (time.monotonic() - self.last)
+        if wait > 0:
+            time.sleep(wait)
+        url = self.url(path)
+        body = urllib.parse.urlencode(data).encode() if data is not None else None
+        req = urllib.request.Request(url, data=body, headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml",
+            "Referer": self.base + "/",
+        })
+        try:
+            with self.opener.open(req, timeout=30) as res:
+                text = res.read().decode(res.headers.get_content_charset() or "utf-8", "replace")
+                final = res.geturl()
+        except urllib.error.HTTPError as exc:
+            text = exc.read().decode("utf-8", "replace")
+            final = url
+            if exc.code == 429:
+                raise ScrapeError("Schoology says too many requests: wait a while before trying again.")
+            if exc.code >= 500:
+                raise ScrapeError(f"Schoology error {exc.code} on {url}")
+        except urllib.error.URLError as exc:
+            raise ScrapeError(f"Could not reach {url}: {exc.reason}")
+        finally:
+            self.last = time.monotonic()
+        if self.debug_dir:
+            self.count += 1
+            name = re.sub(r"[^a-zA-Z0-9]+", "_", urllib.parse.urlparse(final).path).strip("_") or "home"
+            with open(os.path.join(self.debug_dir, f"{self.count:03d}_{name}.html"), "w", encoding="utf-8") as f:
+                f.write(f"<!-- {final} -->\n" + text)
+        return final, text
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
+# ---------------------------------------------------------------------------
+# HTML helpers
+# ---------------------------------------------------------------------------
+
+class FormParser(HTMLParser):
+    """Collects the forms of a page with their inputs."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.forms = []
+        self.current = None
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "form":
+            self.current = {"action": a.get("action") or "", "inputs": []}
+            self.forms.append(self.current)
+        elif tag in ("input", "select") and self.current is not None:
+            self.current["inputs"].append(a)
+
+    def handle_endtag(self, tag):
+        if tag == "form":
+            self.current = None
 
 
-_NO_REDIRECT = urllib.request.build_opener(_NoRedirect)
+def page_text(fragment):
+    """Visible text of an HTML fragment, one line per block."""
+    fragment = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", fragment)
+    fragment = re.sub(r"(?i)<br\s*/?>|</(div|p|li|h\d|span|a|td|tr)>", "\n", fragment)
+    text = html.unescape(re.sub(r"<[^>]+>", " ", fragment))
+    return [re.sub(r"\s+", " ", line).strip() for line in text.split("\n") if line.strip()]
 
 
-def find_period(*titles):
-    for title in titles:
-        for pattern in PERIOD_PATTERNS:
-            m = pattern.search(title or "")
+def logged_in(text):
+    return bool(re.search(r'href="/logout|/logout"|class="[^"]*user-menu', text)) and not re.search(
+        r'type="password"', text)
+
+
+# ---------------------------------------------------------------------------
+# Schoology pages
+# ---------------------------------------------------------------------------
+
+def login(session, username, password):
+    url, text = session.request("/login")
+    parser = FormParser()
+    parser.feed(text)
+    form = next((f for f in parser.forms if any((i.get("type") or "").lower() == "password" for i in f["inputs"])), None)
+    if form is None:
+        raise ScrapeError("No login form found on the Schoology login page. If your school's login sends "
+                          "you to Google or Microsoft, this script can't log in.")
+    data = {}
+    user_field = pass_field = None
+    for inp in form["inputs"]:
+        name = inp.get("name")
+        if not name:
+            continue
+        kind = (inp.get("type") or "text").lower()
+        if kind == "password":
+            pass_field = name
+        elif kind in ("text", "email") and user_field is None:
+            user_field = name
+        elif kind in ("hidden", "submit") or kind == "select":
+            data[name] = inp.get("value") or ""
+        elif kind in ("checkbox", "radio") and "checked" in inp:
+            data[name] = inp.get("value") or "on"
+    if not user_field or not pass_field:
+        raise ScrapeError("The login form doesn't look like a username/password form.")
+    data[user_field] = username
+    data[pass_field] = password
+    action = urllib.parse.urljoin(url, html.unescape(form["action"]) or url)
+    final, text = session.request(action, data)
+    if not logged_in(text):
+        final, text = session.request("/home")
+    if not logged_in(text):
+        raise ScrapeError("Login failed: check your username and password (or run with --debug).")
+    print("Logged in.")
+
+
+def my_profile(session):
+    final, text = session.request("/user")
+    m = re.search(r"/user/(\d+)", final) or re.search(r'href="/user/(\d+)(?:/info)?"', text)
+    if not m:
+        raise ScrapeError("Could not find your own profile.")
+    return m.group(1)
+
+
+def find_user(session, name):
+    """Return (uid, display name) for a name, a profile link or a user id."""
+    m = re.search(r"/user/(\d+)", name) or re.fullmatch(r"\s*(\d{4,})\s*", name)
+    if m:
+        return m.group(1), None
+    _, text = session.request("/search/user?" + urllib.parse.urlencode({"s": name}))
+    results = []
+    for uid, label in re.findall(r'href="/user/(\d+)(?:/info)?"[^>]*>(.*?)</a>', text, re.S):
+        label = " ".join(page_text(label))
+        if label and (uid, label) not in results:
+            results.append((uid, label))
+    exact = [r for r in results if r[1].lower() == name.lower()]
+    if exact:
+        return exact[0]
+    loose = [r for r in results if all(part in r[1].lower() for part in name.lower().split())]
+    if len(loose) == 1:
+        return loose[0]
+    if len(loose) > 1:
+        raise ScrapeError(f"several people match “{name}”: " + ", ".join(f"{l} (/user/{u})" for u, l in loose[:5])
+                          + ". Give their profile link instead.")
+    raise ScrapeError(f"nobody found for “{name}”. Check the spelling or give their profile link.")
+
+
+def parse_courses(text):
+    """Courses on a profile: [{course, section, period}]. Each course is a link to
+    /course/<id>; the section is the first line of text that follows it."""
+    links = list(re.finditer(r'<a\b[^>]*href="/course/(\d+)[^"]*"[^>]*>(.*?)</a>', text, re.S | re.I))
+    courses = []
+    seen = set()
+    for i, m in enumerate(links):
+        title_lines = page_text(m.group(2))
+        if not title_lines:
+            continue  # a picture link: the title link follows
+        title = " ".join(title_lines)
+        end = links[i + 1].start() if i + 1 < len(links) else min(len(text), m.end() + 2000)
+        after = page_text(text[m.end():end])
+        section = after[0] if after else ""
+        if section.lower() in ("", title.lower()):
+            section = after[1] if len(after) > 1 else ""
+        if len(section) > 120:
+            section = ""
+        key = (m.group(1), title, section)
+        if key in seen:
+            continue
+        seen.add(key)
+        p = PERIOD_RE.search(section) or PERIOD_RE.search(title)
+        courses.append({"course": title, "section": section, "period": f"Period {int(p.group(1))}" if p else OTHER})
+    return courses
+
+
+def profile_courses(session, uid):
+    name = None
+    for path in (f"/user/{uid}/courses/list", f"/user/{uid}/courses", f"/user/{uid}/info"):
+        _, text = session.request(path)
+        if name is None:
+            m = re.search(r'<h2[^>]*class="[^"]*page-title[^"]*"[^>]*>(.*?)</h2>', text, re.S) \
+                or re.search(r"<title>(.*?)</title>", text, re.S)
             if m:
-                value = m.group(1).upper()
-                return f"Period {value}" if value.isdigit() else f"Block {value}"
-    return ""
+                name = " ".join(page_text(m.group(1))).split("|")[0].strip()
+        courses = parse_courses(text)
+        if courses:
+            return name, courses
+    return name, []
 
 
-def period_sort_key(period):
+# ---------------------------------------------------------------------------
+# Sheet
+# ---------------------------------------------------------------------------
+
+def period_key(period):
     m = re.search(r"(\d+)$", period)
-    return (0, int(m.group(1)), period) if m else (1, 0, period or "~")
-
-
-def fetch_from_schoology(client):
-    me = client.get("/users/me")
-    my_name = me.get("name_display") or f"{me.get('name_first', '')} {me.get('name_last', '')}".strip()
-    sections = client.get_all(f"/users/{me['uid']}/sections", "section")
-    classes = []
-    for sec in sections:
-        course = sec.get("course_title") or sec.get("section_title") or "Course"
-        title = sec.get("section_title") or ""
-        period = find_period(title, course, sec.get("section_code") or "")
-        members = client.get_all(f"/sections/{sec['id']}/enrollments", "enrollment")
-        teachers = [m.get("name_display", "") for m in members if str(m.get("admin")) == "1"]
-        students = sorted({m.get("name_display", "") for m in members
-                           if str(m.get("admin")) != "1" and m.get("name_display")})
-        classes.append({"course": course, "section": title, "period": period,
-                        "teacher": ", ".join(t for t in teachers if t), "students": students})
-        print(f"  {period or '(no period found)':<12} {course} — {len(students)} students")
-    return my_name, classes
-
-
-def read_schedule(path):
-    """A my_schedule.csv file: Student, Period, Course, Section, Teacher."""
-    rows = []
-    with open(path, newline="", encoding="utf-8") as f:
-        for row in csv.DictReader(f):
-            if row.get("Student") and row.get("Course"):
-                rows.append({k: (row.get(k) or "").strip() for k in ("Student", "Period", "Course", "Section", "Teacher")})
-    return rows
+    return (0, int(m.group(1))) if m else (1, 0)
 
 
 def write_csv(path, header, rows):
@@ -177,99 +267,94 @@ def write_csv(path, header, rows):
         writer.writerows(rows)
 
 
-def build(my_name, classes, shared, out_dir, find=None):
-    # student -> period -> set of courses
-    sheet = {}
-
-    def put(student, period, course):
-        sheet.setdefault(student, {}).setdefault(period or "(unknown period)", set()).add(course)
-
-    for c in classes:
-        put(my_name, c["period"], c["course"])
-        for student in c["students"]:
-            put(student, c["period"], c["course"])
-    complete = {my_name} if my_name else set()
-    for row in shared:  # friends' own schedules: complete for them
-        put(row["Student"], row["Period"], row["Course"])
-        complete.add(row["Student"])
-
-    periods = sorted({p for s in sheet.values() for p in s}, key=period_sort_key)
+def build(people, out_dir, find=None):
+    """people: {name: [course dicts]}"""
     os.makedirs(out_dir, exist_ok=True)
+    periods = sorted({c["period"] for cs in people.values() for c in cs}, key=period_key)
+    label = lambda c: f"{c['course']} ({c['section']})" if c["section"] else c["course"]
+    write_csv(os.path.join(out_dir, "master_schedule.csv"), ["Name"] + periods,
+              [[name] + [" / ".join(label(c) for c in courses if c["period"] == p) for p in periods]
+               for name, courses in people.items()])
 
-    if my_name and classes:
-        write_csv(os.path.join(out_dir, "my_schedule.csv"), ["Student", "Period", "Course", "Section", "Teacher"],
-                  [[my_name, c["period"], c["course"], c["section"], c["teacher"]]
-                   for c in sorted(classes, key=lambda c: period_sort_key(c["period"]))])
+    classes = {}
+    for name, courses in people.items():
+        for c in courses:
+            classes.setdefault((c["course"], c["section"], c["period"]), []).append(name)
+    rows = sorted(classes.items(), key=lambda kv: (period_key(kv[0][2]), kv[0][0].lower()))
+    write_csv(os.path.join(out_dir, "classes.csv"), ["Period", "Course", "Section", "People", "How many"],
+              [[p, c, s, ", ".join(names), len(names)] for (c, s, p), names in rows])
 
-    # Complete schedules first (you and the friends who shared), then classmates
-    students = sorted(sheet, key=lambda s: (s not in complete, s.lower()))
-    write_csv(os.path.join(out_dir, "master_schedule.csv"), ["Student", "Schedule"] + periods,
-              [[s, "complete" if s in complete else "only shared classes"]
-               + [" / ".join(sorted(sheet[s].get(p, ()))) for p in periods] for s in students])
-
-    if classes:
-        known = set(sheet)
-        write_csv(os.path.join(out_dir, "shared_classes.csv"), ["Period", "Course", "Teacher", "Classmates"],
-                  [[c["period"], c["course"], c["teacher"], ", ".join(s for s in c["students"] if s != my_name and s in known)]
-                   for c in sorted(classes, key=lambda c: period_sort_key(c["period"]))])
-
-    print(f"\nWrote {len(students)} students x {len(periods)} periods to {os.path.abspath(out_dir)}/")
-    for name in ("master_schedule.csv", "my_schedule.csv", "shared_classes.csv"):
-        if os.path.exists(os.path.join(out_dir, name)):
-            print(f"  {name}")
-
+    print(f"\nWrote {len(people)} people to {os.path.abspath(out_dir)}/master_schedule.csv and classes.csv")
+    together = [(k, n) for k, n in rows if len(n) > 1]
+    if together:
+        print("\nClasses you share:")
+        for (c, s, p), names in together:
+            print(f"  {p:<14} {c}{' (' + s + ')' if s else ''}: {', '.join(names)}")
     if find:
-        # "Who takes X?" — handy when changing schedules
-        needle = find.lower()
         print(f"\nWho takes something matching “{find}”:")
-        hits = 0
-        for p in periods:
-            names = sorted(s for s in sheet if any(needle in c.lower() for c in sheet[s].get(p, ())))
-            if names:
-                hits += 1
-                courses = sorted({c for s in names for c in sheet[s][p] if needle in c.lower()})
-                print(f"  {p}: {' / '.join(courses)}\n    {', '.join(names)}")
+        hits = [(k, n) for k, n in rows if find.lower() in (k[0] + " " + k[1]).lower()]
+        for (c, s, p), names in hits:
+            print(f"  {p:<14} {c}{' (' + s + ')' if s else ''}: {', '.join(names)}")
         if not hits:
-            print("  nobody in the sheet")
+            print("  nobody in the list")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Build a master schedule sheet from Schoology.")
-    parser.add_argument("link", nargs="?", help="your Schoology link, e.g. https://myschool.schoology.com")
-    parser.add_argument("--merge", nargs="*", default=[], metavar="CSV",
-                        help="my_schedule.csv files your friends sent you")
-    parser.add_argument("--only-merge", nargs="*", metavar="CSV",
-                        help="don't contact Schoology, only merge these schedule files")
+    parser = argparse.ArgumentParser(description="Schedule sheet for you and your friends, from Schoology.")
+    parser.add_argument("link", help="your Schoology link, e.g. https://myschool.schoology.com")
+    parser.add_argument("username", help="your Schoology username or email")
+    parser.add_argument("friends", nargs="*", help="friends' names (as in Schoology) or profile links")
+    parser.add_argument("--friends-file", help="text file with one friend (name or profile link) per line")
     parser.add_argument("--out", default="schedules", help="output folder (default: ./schedules)")
-    parser.add_argument("--find", help="also list who takes a class matching this text, per period")
-    parser.add_argument("--api", default=API, help=argparse.SUPPRESS)
+    parser.add_argument("--find", help="also list who takes a class matching this text")
+    parser.add_argument("--debug", action="store_true", help="save the pages read in OUT/debug/")
     args = parser.parse_args()
 
-    shared = []
-    for path in (args.only_merge or []) + args.merge:
-        try:
-            rows = read_schedule(path)
-        except OSError as exc:
-            sys.exit(f"Can't read {path}: {exc.strerror}")
-        print(f"Merged {path}: {len({r['Student'] for r in rows})} student(s), {len(rows)} classes")
-        shared.extend(rows)
+    friends = list(args.friends)
+    if args.friends_file:
+        with open(args.friends_file, encoding="utf-8") as f:
+            friends += [line.strip() for line in f if line.strip() and not line.startswith("#")]
+    if not friends:
+        print("No friends given: the sheet will only contain your own schedule.")
+    if len(friends) > 40:
+        sys.exit("That's a lot of people: this script is meant for a list of friends (40 at most).")
 
-    my_name, classes = "", []
-    if args.only_merge is None:
-        if not args.link:
-            parser.error("give your Schoology link (or use --only-merge)")
-        link = args.link if args.link.startswith("http") else "https://" + args.link
-        key = os.environ.get("SCHOOLOGY_KEY") or input(f"Consumer key (from {link.rstrip('/')}/api): ").strip()
-        secret = os.environ.get("SCHOOLOGY_SECRET") or getpass.getpass("Consumer secret (hidden): ").strip()
-        print("Reading your courses from Schoology…")
-        try:
-            my_name, classes = fetch_from_schoology(Schoology(key, secret, args.api))
-        except SchoologyError as exc:
-            sys.exit(f"Error: {exc}")
-        if not classes:
-            print("No courses found for this account.")
+    link = args.link if args.link.startswith("http") else "https://" + args.link
+    debug_dir = os.path.join(args.out, "debug") if args.debug else None
+    if debug_dir:
+        os.makedirs(debug_dir, exist_ok=True)
+    password = os.environ.get("SCHOOLOGY_PASSWORD") or getpass.getpass("Schoology password (hidden): ")
+    session = Session(link, debug_dir)
 
-    build(my_name, classes, shared, args.out, args.find)
+    people = {}
+    problems = []
+    try:
+        login(session, args.username, password)
+        me_name, my_courses = profile_courses(session, my_profile(session))
+        people[me_name or "Me"] = my_courses
+        print(f"  {me_name or 'Me'}: {len(my_courses)} courses")
+        for friend in friends:
+            try:
+                uid, display = find_user(session, friend)
+                name, courses = profile_courses(session, uid)
+                name = display or name or friend
+                if not courses:
+                    problems.append(f"{name}: no course list found on their profile")
+                people[name] = courses
+                print(f"  {name}: {len(courses)} courses")
+            except ScrapeError as exc:
+                problems.append(f"{friend}: {exc}")
+                print(f"  {friend}: {exc}")
+    except ScrapeError as exc:
+        sys.exit(f"Error: {exc}")
+
+    build(people, args.out, args.find)
+    if problems:
+        print("\nCould not get everything:")
+        for p in problems:
+            print(f"  {p}")
+        if not args.debug:
+            print("Run again with --debug and send the files of the debug folder if this looks wrong.")
 
 
 if __name__ == "__main__":
