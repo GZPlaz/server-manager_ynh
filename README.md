@@ -47,6 +47,16 @@ sudo yunohost app upgrade server-manager -u https://github.com/GZPlaz/server-man
 
 (Run upgrades from the YunoHost admin interface or a real SSH session, not from the app's own terminal: upgrading restarts the app, which ends its terminal sessions.)
 
+## Upgrading custom apps without SSH
+
+YunoHost's admin interface only upgrades apps from its catalog; apps installed from a link (like this one) normally need `yunohost app upgrade APP -u LINK` over SSH. The built-in script **app-updates.py** (Scripts tab › Built-in scripts) does it for you:
+
+- **Run** with no arguments: lists your custom apps, with the installed and latest code of each, and which ones have an update.
+- Arguments `--upgrade server-manager` (or any app name), or `--all`: upgrades them, with the progress shown in the terminal.
+- Each app's repository link is found automatically when the app's package says where it lives (Server Manager does). For other apps, save it once: `--set-url myapp https://github.com/me/myapp_ynh` (add `/tree/BRANCH` to follow a specific branch).
+
+It needs the app's full access (it runs YunoHost commands as root). Upgrading Server Manager itself this way is fine: the app restarts by itself about 10 seconds after the upgrade ends, which closes the terminal.
+
 ## Schoology schedule script
 
 A built-in script (Scripts tab › Built-in scripts › `schoology-schedule.py`) that logs in to Schoology as you and builds a schedule sheet for you and the friends you list, from the course lists on their profiles. Tap **Help** next to it for the complete guide.

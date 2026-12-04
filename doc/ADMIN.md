@@ -21,6 +21,8 @@ The Scripts tab keeps scripts in `/home/yunohost.app/__APP__/scripts/` (readable
 
 Built-in scripts (shipped with the app, read-only) appear at the top of the Scripts tab: they can be run with arguments, show their help, or be copied to your own scripts to change them.
 
+To upgrade apps installed from a link (this one included) without SSH, run the built-in script `app-updates.py` from the Scripts tab: without arguments it shows which custom apps have updates, `--upgrade APP` or `--all` upgrades them. Links it can't guess are saved once with `--set-url APP LINK` (stored in `/etc/yunohost/server-manager-app-urls.json`).
+
 Upgrades and configuration changes no longer stop the app while they run: it restarts about 10 seconds after they finish, so they can safely be started from the app's own terminal.
 
 ### Changing the managed folder or the access level

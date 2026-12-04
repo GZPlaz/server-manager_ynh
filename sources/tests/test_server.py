@@ -605,6 +605,7 @@ class ServerTestCase(unittest.TestCase):
         status, data = self.get("terminal/scripts/list")
         builtin = {i["name"]: i for i in data["builtin"]}
         self.assertIn("schoology-schedule.py", builtin)
+        self.assertIn("app-updates.py", builtin)
         self.assertIn("Schoology", builtin["schoology-schedule.py"]["description"])
         status, data = self.get("terminal/scripts/read", name="schoology-schedule.py", builtin="1")
         self.assertEqual(status, 200)
