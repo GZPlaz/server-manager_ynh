@@ -14,6 +14,19 @@ HOW IT WORKS
 
   Two people are in the same class when both the course and its section line
   are the same (so Chemistry period 2 and Chemistry period 5 are different).
+
+HOW PERIODS ARE FOUND
+  1. stated in the section or title: "Period 4", "Per. 4", "P4", "4th period"
+  2. a class has the same period for everybody in it
+  3. the number after the course code ("G34901 1 ...") is used as the period
+     only if it matches the period on the classes where both are shown
+  4. deduction: nobody has two classes in the same period (a 1st semester and
+     a 2nd semester class can share one), so a class that only fits in one
+     free period gets it; this repeats as each answer unlocks others
+  classes.csv says how each period was found; in master_schedule.csv,
+  "[period deduced]" and "[period guessed]" mark the ones that weren't stated.
+  Give the number of periods of your school day with --periods (e.g. 8): the
+  deductions are more reliable with it.
   Your password is asked when the script starts (typing is hidden) and is
   never saved.
 
@@ -39,6 +52,12 @@ EXAMPLES
 
   A friend with a common name (use their profile link instead):
     https://myschool.schoology.com my.name https://myschool.schoology.com/user/123456/info
+
+ALL YOUR FRIENDS IN ONE COURSE
+  If one course (or club) has all your friends, give its number: friends are
+  looked for in its member list first. The number is in the course's link,
+  e.g. https://myschool.schoology.com/course/3305225939/materials
+    https://myschool.schoology.com my.name --friends-file friends.txt --course 3305225939
 
 LOTS OF NAMES
   1. Put the names in a text file, one per line. In Server Manager: open your
@@ -73,6 +92,8 @@ LOTS OF NAMES
 OPTIONS
   --friends-file FILE  read friends from FILE (one per line)
   --add                add to the existing sheet instead of starting a new one
+  --course ID          look for friends in this course's member list first
+  --periods N          number of periods in a school day (e.g. 8)
   --find TEXT          list who takes a course matching TEXT, period by period
   --out FOLDER         where to write the sheets (default: ~/schedules)
   --debug              save the pages read in FOLDER/debug/, to find out
@@ -105,7 +126,28 @@ USER_AGENT = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1
               "(KHTML, like Gecko) Version/17.0 Safari/605.1.15")
 DELAY = 1.0  # seconds between page loads, to stay gentle with Schoology
 
-PERIOD_RE = re.compile(r"\b(?:period|per\.?|pd\.?)\s*([0-9]{1,2})\b", re.I)
+# Ways a period is written in a section or course title
+PERIOD_PATTERNS = [
+    re.compile(r"\b(?:period|per\.?|pd\.?|prd\.?)\s*#?\s*([0-9]{1,2})\b", re.I),      # Period 4, Per. 4, Pd 4
+    re.compile(r"\b([0-9]{1,2})(?:st|nd|rd|th)\s*(?:period|per\.?|pd\.?|hour|hr)\b", re.I),  # 4th period, 4th hour
+    re.compile(r"(?:^|[\s(\-/])p([0-9]{1,2})(?=$|[\s)\-/,])", re.I),                     # P4
+    re.compile(r"\bhour\s*([0-9]{1,2})\b", re.I),                                       # Hour 4
+]
+# A course code with a section number, then a number: "G34901 1 AP Human Geography"
+CODE_NUMBER_RE = re.compile(r"^\s*[A-Z]{1,4}\d{3,}[A-Z]?\s*-?\s+([0-9]{1,2})\b")
+SEMESTER_RE = [
+    (1, re.compile(r"\b(?:1st|first)\s*sem|\bsem(?:ester)?\.?\s*1\b|\bS1\b|\bfall\b", re.I)),
+    (2, re.compile(r"\b(?:2nd|second)\s*sem|\bsem(?:ester)?\.?\s*2\b|\bS2\b|\bspring\b", re.I)),
+]
+
+
+def stated_period(*texts):
+    for text in texts:
+        for pattern in PERIOD_PATTERNS:
+            m = pattern.search(text or "")
+            if m and 0 < int(m.group(1)) <= 12:
+                return int(m.group(1))
+    return None
 OTHER = "Other courses"
 
 
@@ -279,7 +321,10 @@ class Finder:
 
     SEARCH_PATHS = ("/search/user?s={q}", "/search/users?s={q}", "/search?s={q}&filter=user", "/search?s={q}")
 
-    def __init__(self, session, my_uid, my_course_ids):
+    def __init__(self, session, my_uid, my_course_ids, priority_courses=()):
+        self.priority_courses = list(priority_courses)
+        self.priority = None
+        self.priority_note = ""
         self.session = session
         self.my_uid = my_uid
         self.my_course_ids = my_course_ids
@@ -304,27 +349,59 @@ class Finder:
                 return hits
         return []
 
+    def course_members(self, cid, failures, max_pages=40):
+        """{uid: name} of the members of a course, reading all the pages of its member list."""
+        def people_in(text):
+            if text.lstrip().startswith("{"):
+                try:
+                    data = json.loads(text)
+                    if isinstance(data, dict):
+                        text = data.get("html") or json.dumps(data)
+                except ValueError:
+                    pass
+            return dict(user_links(text, skip={self.my_uid}))
+
+        found = {}
+        for page in range(1, max_pages + 1):
+            try:
+                _, text = self.session.request(f"/enrollments/edit/members/course/{cid}/ajax?ss=&p={page}")
+            except ScrapeError as exc:  # one page failing doesn't stop the others
+                failures.append(str(exc))
+                break
+            new = {u: n for u, n in people_in(text).items() if u not in found}
+            if not new:
+                break
+            found.update(new)
+        if not found:
+            for path in (f"/course/{cid}/members", f"/course/{cid}/enrollments"):
+                try:
+                    _, text = self.session.request(path)
+                except ScrapeError as exc:
+                    failures.append(str(exc))
+                    continue
+                found = people_in(text)
+                if found:
+                    break
+        return found
+
+    def load_priority(self):
+        """Members of the courses given with --course: friends are looked for there first."""
+        self.priority = {}
+        failures = []
+        for cid in self.priority_courses:
+            members = self.course_members(cid, failures)
+            print(f"  course {cid}: {len(members)} members")
+            self.priority.update(members)
+        self.priority_note = (f"members of course{'s' if len(self.priority_courses) > 1 else ''} "
+                              f"{', '.join(self.priority_courses)}: {len(self.priority)} people found")
+        if failures:
+            self.priority_note += f" (some pages couldn't be read, e.g. {failures[0]})"
+
     def _load_members(self):
         self.members = {}
         failures = []
         for cid in self.my_course_ids:
-            for path in (f"/enrollments/edit/members/course/{cid}/ajax?ss=&p=1",
-                         f"/course/{cid}/members", f"/course/{cid}/enrollments"):
-                try:
-                    _, text = self.session.request(path)
-                except ScrapeError as exc:  # one course failing doesn't stop the others
-                    failures.append(str(exc))
-                    continue
-                if text.lstrip().startswith("{"):
-                    try:
-                        data = json.loads(text)
-                        text = data.get("html") or json.dumps(data) if isinstance(data, dict) else text
-                    except ValueError:
-                        pass
-                people = user_links(text, skip={self.my_uid})
-                if people:
-                    self.members.update(dict(people))
-                    break
+            self.members.update(self.course_members(cid, failures, max_pages=5))
         self.members_note = f"members of your {len(self.my_course_ids)} courses: {len(self.members)} people found"
         if failures:
             self.members_note += f" ({len(failures)} page{'s' if len(failures) > 1 else ''} couldn't be read, e.g. {failures[0]})"
@@ -335,7 +412,15 @@ class Finder:
         if m:
             return m.group(1), None
         self.notes = []
-        hits = self._search(name)
+        hits = []
+        if self.priority_courses:
+            if self.priority is None:
+                self.load_priority()
+            hits = [(u, n) for u, n in self.priority.items() if name_matches(name, n)]
+            if not hits:
+                self.notes.append(self.priority_note + ", none matching")
+        if not hits:
+            hits = self._search(name)
         if not hits:
             if self.members is None:
                 print("  (looking through the members of your courses, this takes a moment…)")
@@ -374,8 +459,9 @@ def parse_courses(text):
         if key in seen:
             continue
         seen.add(key)
-        p = PERIOD_RE.search(section) or PERIOD_RE.search(title)
-        courses.append({"id": m.group(1), "course": title, "section": section, "period": f"Period {int(p.group(1))}" if p else OTHER})
+        p = stated_period(section, title)
+        courses.append({"id": m.group(1), "course": title, "section": section,
+                        "period": f"Period {p}" if p else OTHER, "how": "stated in the section" if p else ""})
     return courses
 
 
@@ -411,6 +497,126 @@ def profile_courses(session, uid):
 # Sheet
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Working out the periods
+# ---------------------------------------------------------------------------
+
+def semesters(course):
+    """The semesters a course takes place in: {1}, {2} or {1, 2} (full year)."""
+    for sem, pattern in SEMESTER_RE:
+        if pattern.search(course["course"]) or pattern.search(course["section"]):
+            return {sem}
+    return {1, 2}
+
+
+def timetabled(course):
+    """Looks like a real class (a course code or a stated period), not a club,
+    a counseling page or a "Class of 2029" group."""
+    return bool(course.get("how")) or bool(re.search(r"[A-Za-z]{1,4}\d{3,}", course["section"] + " " + course["course"]))
+
+
+def infer_periods(people, day_periods=None):
+    """Fill in the period of the classes whose section doesn't state it, and
+    record how each period was found in course["how"]. Steps:
+      1. stated in the section ("Period 4", "P4", "4th period"...),
+      2. one class = one period for everybody in it,
+      3. the number after the course code, if it proves to be the period on
+         the classes where the period is also stated,
+      4. deduction: nobody has two classes in the same period (and semester),
+         so a class that fits in only one free period gets that period.
+    Returns a list of notes explaining what was learned."""
+    notes = []
+    classes = {}  # (course, section) -> {"courses": [...], "people": set, "period", "how", "sems"}
+    for name, courses in people.items():
+        for c in courses:
+            cl = classes.setdefault((c["course"], c["section"]), {"courses": [], "people": set(), "period": None, "how": ""})
+            cl["courses"].append(c)
+            cl["people"].add(name)
+            if c["period"].startswith("Period ") and c.get("how", "").startswith("stated") and not cl["period"]:
+                cl["period"], cl["how"] = int(c["period"].split()[1]), "stated in the section"
+    for cl in classes.values():
+        cl["sems"] = semesters(cl["courses"][0])
+        cl["timetabled"] = timetabled(cl["courses"][0])
+
+    # 3. Is the number after the course code the period?
+    agree = total = 0
+    for (course, section), cl in classes.items():
+        m = CODE_NUMBER_RE.match(section)
+        if m and cl["period"]:
+            total += 1
+            agree += int(m.group(1)) == cl["period"]
+    number_is_period = total >= 2 and agree / total >= 0.8
+    if total:
+        notes.append(f"the number after the course code matched the period in {agree} of {total} classes: "
+                     + ("used as the period" if number_is_period else "treated as a section number, not a period"))
+    if number_is_period:
+        for (course, section), cl in classes.items():
+            m = CODE_NUMBER_RE.match(section)
+            if m and not cl["period"]:
+                cl["period"], cl["how"] = int(m.group(1)), f"number after the course code ({agree}/{total} match)"
+
+    known = {cl["period"] for cl in classes.values() if cl["period"]}
+    if not known:
+        notes.append("no period is stated anywhere: periods can't be worked out")
+    else:
+        if day_periods:
+            periods = list(range(1, day_periods + 1))
+        else:
+            periods = list(range(1, max(known) + 1))
+            notes.append(f"assuming the day has periods 1 to {max(known)} (the highest period seen): "
+                         "if it has more, give the real number with --periods, e.g. --periods 8")
+
+        def busy(name, exclude=None):
+            slots = set()
+            for key, cl in classes.items():
+                if name in cl["people"] and cl["period"] and key != exclude:
+                    slots |= {(cl["period"], sem) for sem in cl["sems"]}
+            return slots
+
+        # 4. Deduce, again and again, as each answer can unlock others
+        changed = True
+        while changed:
+            changed = False
+            for key, cl in classes.items():
+                if cl["period"] or not cl["timetabled"]:
+                    continue
+                candidates = [p for p in periods
+                              if all(all((p, sem) not in busy(name, key) for sem in cl["sems"]) for name in cl["people"])]
+                if len(candidates) == 1:
+                    who = sorted(cl["people"])
+                    cl["period"] = candidates[0]
+                    cl["how"] = ("the only free period of " + who[0] if len(who) == 1
+                                 else f"the only period free for all {len(who)} people in it")
+                    changed = True
+
+        # Not certain: a likely period, when the number after the course code fits
+        if not number_is_period and not (total and agree / total < 0.5):
+            for key, cl in classes.items():
+                m = CODE_NUMBER_RE.match(key[1])
+                if cl["period"] or not cl["timetabled"] or not m:
+                    continue
+                p = int(m.group(1))
+                if p in periods and all(all((p, sem) not in busy(n, key) for sem in cl["sems"]) for n in cl["people"]):
+                    cl["period"], cl["how"] = p, "guess: number after the course code"
+
+    for cl in classes.values():
+        for c in cl["courses"]:
+            c["period"] = f"Period {cl['period']}" if cl["period"] else OTHER
+            c["how"] = cl["how"]
+    counts = {}
+    for cl in classes.values():
+        if cl["how"]:
+            kind = cl["how"].split(":")[0].split(" (")[0]
+            kind = "deduced" if kind.startswith("the only") else kind
+            counts[kind] = counts.get(kind, 0) + 1
+    if counts:
+        notes.append("periods found: " + ", ".join(f"{n} {k}" for k, n in sorted(counts.items(), key=lambda kv: -kv[1])))
+    unknown = sum(1 for cl in classes.values() if not cl["period"] and cl["timetabled"])
+    if unknown:
+        notes.append(f"{unknown} class{'es' if unknown > 1 else ''} still without a period (in \"{OTHER}\")")
+    return notes
+
+
 def period_key(period):
     m = re.search(r"(\d+)$", period)
     return (0, int(m.group(1))) if m else (1, 0)
@@ -437,18 +643,27 @@ def build(people, out_dir, find=None):
     with open(os.path.join(out_dir, "people.json"), "w", encoding="utf-8") as f:
         json.dump(people, f, indent=1)  # kept for --add
     periods = sorted({c["period"] for cs in people.values() for c in cs}, key=period_key)
-    label = lambda c: f"{c['course']} ({c['section']})" if c["section"] else c["course"]
+    def label(c):
+        text = f"{c['course']} ({c['section']})" if c["section"] else c["course"]
+        how = c.get("how", "")
+        if how.startswith("guess"):
+            text += " [period guessed]"
+        elif how.startswith("the only"):
+            text += " [period deduced]"
+        return text
     write_csv(os.path.join(out_dir, "master_schedule.csv"), ["Name"] + periods,
               [[name] + [" / ".join(label(c) for c in courses if c["period"] == p) for p in periods]
                for name, courses in people.items()])
 
     classes = {}
+    how = {}
     for name, courses in people.items():
         for c in courses:
             classes.setdefault((c["course"], c["section"], c["period"]), []).append(name)
+            how[(c["course"], c["section"], c["period"])] = c.get("how", "")
     rows = sorted(classes.items(), key=lambda kv: (period_key(kv[0][2]), kv[0][0].lower()))
-    write_csv(os.path.join(out_dir, "classes.csv"), ["Period", "Course", "Section", "People", "How many"],
-              [[p, c, s, ", ".join(names), len(names)] for (c, s, p), names in rows])
+    write_csv(os.path.join(out_dir, "classes.csv"), ["Period", "Course", "Section", "People", "How many", "How the period was found"],
+              [[p, c, s, ", ".join(names), len(names), how[(c, s, p)]] for (c, s, p), names in rows])
 
     print(f"\nWrote {len(people)} people to {os.path.abspath(out_dir)}/master_schedule.csv and classes.csv")
     together = [(k, n) for k, n in rows if len(n) > 1]
@@ -475,6 +690,11 @@ def main():
     parser.add_argument("--out", default=os.path.join(os.path.expanduser("~"), "schedules"),
                         help="output folder (default: schedules in your home folder)")
     parser.add_argument("--find", help="also list who takes a class matching this text")
+    parser.add_argument("--course", action="append", default=[], metavar="ID",
+                        help="look for friends among the members of this course first (its number from its "
+                             "link, e.g. 3305225939); can be given several times")
+    parser.add_argument("--periods", type=int, metavar="N",
+                        help="number of periods in a school day (helps working out the missing periods)")
     parser.add_argument("--add", action="store_true",
                         help="add this run's people to the existing sheet instead of starting a new one")
     parser.add_argument("--debug", action="store_true", help="save the pages read in OUT/debug/")
@@ -512,7 +732,8 @@ def main():
         login(session, args.username, password)
         my_uid = my_profile(session)
         me_name, my_courses = profile_courses(session, my_uid)
-        finder = Finder(session, my_uid, list(dict.fromkeys(c["id"] for c in my_courses)))
+        priority = [re.sub(r"\D", "", re.search(r"(\d{5,})", c).group(1)) for c in args.course if re.search(r"\d{5,}", c)]
+        finder = Finder(session, my_uid, list(dict.fromkeys(c["id"] for c in my_courses)), priority)
         people[me_name or "Me"] = my_courses
         print(f"  {me_name or 'Me'}: {len(my_courses)} courses")
         for friend in friends:
@@ -537,6 +758,11 @@ def main():
         merged = dict(previous)
         merged.update(people)  # this run's data replaces older data for the same person
         people = merged
+    notes = infer_periods(people, args.periods)
+    if notes:
+        print("\nWorking out the periods:")
+        for note in notes:
+            print(f"  {note}")
     build(people, args.out, args.find)
     if problems:
         print("\nCould not get everything:")

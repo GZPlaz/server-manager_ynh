@@ -71,6 +71,10 @@ https://myschool.schoology.com my.name "Alex Kim" "Sam Lee"
 - Add `--find chem` to see who takes a matching course, period by period — handy before changing schedules.
 - The results are in `~/schedules/` (`/root/schedules` with full access): `master_schedule.csv` (one row per person, one column per period; courses without "Period N" in their section go in "Other courses") and `classes.csv` (who from your list is in each class). Open them in the editor, or download them for Excel / Google Sheets.
 
+**All your friends in one course.** Add `--course 3305225939` (the number from the course's link): friends are looked for in that course's member list first, which is the most reliable way to find them.
+
+**Periods.** When a section doesn't say "Period N", the script works it out: a class has the same period for everybody in it, the number after the course code is used if it proves to be the period, and since nobody has two classes at once (1st and 2nd semester classes can share a period), a class that fits in only one free period gets it. `classes.csv` says how each period was found, and the sheet marks deduced and guessed ones. Add `--periods 8` (your school's number of periods) to make the deductions more reliable.
+
 **Lots of names.**
 
 1. Create a text file with one name (or profile link) per line, e.g. `/root/friends.txt` with *New file* in the file manager. Lines starting with `#` are ignored.
