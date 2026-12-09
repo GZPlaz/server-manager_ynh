@@ -2007,7 +2007,19 @@
     if (T.conn && T.connected) T.conn.send(obj);
   }
 
+  // iPads and iPhones replace " and ' with curly quotes and -- with a long dash
+  // as you type ("Smart Punctuation"): the shell doesn't understand those, so
+  // they are turned back into what was meant before being sent.
+  function plainPunctuation(text) {
+    return String(text)
+      .replace(/[\u201C\u201D\u201E\u201F\u2033\u00AB\u00BB]/g, '"')
+      .replace(/[\u2018\u2019\u201A\u201B\u2032]/g, "'")
+      .replace(/[\u2014\u2013]/g, '--')
+      .replace(/\u00A0/g, ' ');
+  }
+
   function termInput(data) {
+    data = plainPunctuation(data);
     if (T.ctrl && data.length === 1) {
       const code = data.toUpperCase().charCodeAt(0);
       if (code >= 64 && code <= 95) data = String.fromCharCode(code - 64);
@@ -2373,7 +2385,7 @@
         if (!T.conn) connectTerminal(S.cwd);
         return;
       }
-      termSend({ type: 'input', data: input.value + '\r' });
+      termSend({ type: 'input', data: plainPunctuation(input.value) + '\r' });
       input.value = '';
       input.focus();
     });
@@ -2462,12 +2474,12 @@
       list.replaceChildren(...r.scripts.map((item) => {
         const args = h('input', { class: 's-args', type: 'text', placeholder: 'Arguments (optional)', spellcheck: 'false', autocapitalize: 'off', autocorrect: 'off' });
         args.value = typed.get(item.name) || '';
-        args.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') runScript(item.name, args.value); });
+        args.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') runScript(item.name, plainPunctuation(args.value)); });
         return h('li', { dataset: { name: item.name } },
           h('span', { class: 's-name', text: item.name }),
           h('span', { class: 's-meta', text: `${fmtSize(item.size)} · ${fmtDate(item.mtime)}` }),
           args,
-          h('button', { class: 'btn primary', type: 'button', text: 'Run', onclick: () => runScript(item.name, args.value) }),
+          h('button', { class: 'btn primary', type: 'button', text: 'Run', onclick: () => runScript(item.name, plainPunctuation(args.value)) }),
           h('button', { class: 'btn', type: 'button', text: 'Edit', onclick: () => openEditor('script:' + item.name, item.name) }),
           h('button', { class: 'btn', type: 'button', text: 'Rename', onclick: () => renameScript(item.name) }),
           h('button', { class: 'btn', type: 'button', text: 'Delete', onclick: () => deleteScript(item.name) }));
@@ -2481,12 +2493,12 @@
           const key = 'builtin:' + item.name;
           const args = h('input', { class: 's-args', type: 'text', placeholder: 'Arguments', spellcheck: 'false', autocapitalize: 'off', autocorrect: 'off' });
           args.value = typed.get(key) || '';
-          args.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') runScript(item.name, args.value, true); });
+          args.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') runScript(item.name, plainPunctuation(args.value), true); });
           return h('li', { class: 'builtin', dataset: { name: key } },
             h('span', { class: 's-name', text: item.name }),
             h('span', { class: 's-meta s-desc', text: item.description || '' }),
             args,
-            h('button', { class: 'btn primary', type: 'button', text: 'Run', onclick: () => runScript(item.name, args.value, true) }),
+            h('button', { class: 'btn primary', type: 'button', text: 'Run', onclick: () => runScript(item.name, plainPunctuation(args.value), true) }),
             h('button', { class: 'btn', type: 'button', text: 'Help', title: 'Show how to use it', onclick: () => runScript(item.name, '--help', true) }),
             h('button', { class: 'btn', type: 'button', text: 'Copy to my scripts', onclick: () => copyBuiltin(item.name) }));
         }), [h('li', { class: 'scripts-heading', text: 'My scripts' })]));
